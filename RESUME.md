@@ -72,11 +72,34 @@ Done in code (uncommitted until the commit right before the 1 AM reboot):
   d3ward's 131-host test rebuilt locally (the hosted d3ward page is archived and
   no longer runs), a cosmetic page, and ad-request counts on cnn/forbes/speedtest.
 
+## First test run (00:33 to 00:44 ET, 2026-11-27, interrupted by the reboot window)
+
+Build with uBlock compiles clean (no new warnings in the new files).
+`Tests/hark_ublock.py`, d3ward's 131 hosts rebuilt locally (blocked/total; the
+9 at baseline are hosts that no longer resolve, so they count as "blocked"
+the same way they did on d3ward's page):
+- none (ad blocker off): 9/131; cosmetic page: nothing hidden; ad requests
+  cnn 8, forbes 0, speedtest 13.
+- shield (Search's own list): 32/131; cosmetic: adsbygoogle hidden only; ad
+  requests cnn 0, forbes 0, speedtest 0.
+- shield + uBlock: lists compiled 5 of 6. Stats: 235,187 network rules,
+  3,549 network exceptions, 3,675 network filters skipped (unsupported options),
+  13,963 generic + 16,385 site-specific hiding rules, 1,674 procedural, 10,436
+  scriptlet filters, 411 HTML filters skipped, 77 selectors skipped.
+  **Shard 0 failed to compile: WKErrorDomain error 6** (one rule WebKit rejects
+  fails the whole list). Its d3ward/cosmetic numbers were still being measured
+  when work stopped for the reboot.
+
 ## Next steps (in order)
 
-1. Run `Tests/hark_ublock.py`; fix any WebKit compile failures of the shards
-   (status line shows "with trouble"), tune the regex conversion if some shard
-   fails, record before/after numbers.
+1. Fix shard 0: find the rule(s) WebKit rejects. Fastest: write each shard's JSON
+   to `<support>/uBlock/shard-N.json` (debug), then bisect-compile with a tiny
+   Swift/JS harness, or compile per rule in batches of 1000. Likely suspects:
+   regex filters with characters WebKit's subset rejects (e.g. `\/`, `^` inside,
+   non-greedy `*?`, `\.` in classes), or empty `if-domain`. Make `urlFilter`
+   reject those, and make `install` retry a failed shard split in halves so one
+   bad rule can never drop a whole shard. Then rerun `python3 Tests/hark_ublock.py`
+   and record before/after.
 2. Diagnose why real uBO MV2 does no cosmetic filtering in Search (open its
    logger/dashboard via `ext-page`, check content script messaging).
 3. Replace the hand-written scriptlets with uBO's own `src/js/resources/*.js`
