@@ -3,6 +3,14 @@
 Work done for Josh by Hark, 2026-11-26/27. Repo: `~/Developer/Search` (clone of
 github.com/driceroland/Search at c92ea7c). Nothing pushed, no PRs, no spending.
 
+## Mac reboot schedule (updated 2026-11-27 18:41 ET)
+
+The Mac now restarts automatically at 23:00 ET every other night (launchd
+`com.hark.reboot48h`; next Sat 2026-11-28 23:00, then 11-30, 12-02, ...), not
+at 01:00 nightly. On those nights commit/checkpoint before 22:45 and start no
+builds or test runs 22:50 to 23:15. Mentions of "the 1 AM reboot" below are
+history from the old schedule.
+
 ## Build
 
     cd ~/Developer/Search && SEARCH_DEV=1 ./build.sh
