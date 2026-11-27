@@ -87,8 +87,9 @@ the same way they did on d3ward's page):
   13,963 generic + 16,385 site-specific hiding rules, 1,674 procedural, 10,436
   scriptlet filters, 411 HTML filters skipped, 77 selectors skipped.
   **Shard 0 failed to compile: WKErrorDomain error 6** (one rule WebKit rejects
-  fails the whole list). Its d3ward/cosmetic numbers were still being measured
-  when work stopped for the reboot.
+  fails the whole list). Even with that shard missing: d3ward 91/131;
+  cosmetic: adsbygoogle and #ad_300x250 hidden, .ad-banner shown; cnn 250 -> 94
+  requests, forbes 111 -> 96, speedtest 34 -> 24, 0 ad requests on all three.
 
 ## Next steps (in order)
 
