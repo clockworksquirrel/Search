@@ -102,7 +102,13 @@ final class Shield: ObservableObject {
         guard let list else { return }
         if !again, holding.object(forKey: controller)?.boolValue == on { return }
         controller.remove(list)
+        for extra in ublockGiven.object(forKey: controller)?.lists ?? [] { controller.remove(extra) }
         if on { controller.add(list) }
+        // uBlock for WebKit (hark/mv2-support) rides on this switch and its
+        // per-site off: its lists go wherever this one goes.
+        let extras = on ? UBlock.shared.lists : []
+        for extra in extras { controller.add(extra) }
+        ublockGiven.setObject(UBlockHeld(extras), forKey: controller)
         holding.setObject(NSNumber(value: on), forKey: controller)
     }
 
@@ -180,6 +186,7 @@ final class Shield: ObservableObject {
     }
 
     func compile() {
+        if UBlock.on { UBlock.shared.start() }
         guard list == nil, !preparing else { return }
         trouble = nil
         var rules: [[String: Any]] = Shield.unwanted.map { domain in
@@ -265,10 +272,21 @@ final class Shield: ObservableObject {
 
     /// Every tab asks for it; whoever asks before it is ready is remembered.
     func protect(_ controller: WKUserContentController) {
+        UBlockPage.shared.attach(controller)
         if list != nil {
             if enabled { set(controller, on: true, again: true) }
         } else {
             waiting.append(controller)
+        }
+    }
+
+    private let ublockGiven = NSMapTable<WKUserContentController, UBlockHeld>.weakToStrongObjects()
+
+    /// uBlock's lists changed: every page holding Shield's list takes them anew.
+    func reapply() {
+        guard list != nil else { return }
+        for case let controller as WKUserContentController in holding.keyEnumerator().allObjects {
+            set(controller, on: holding.object(forKey: controller)?.boolValue ?? false, again: true)
         }
     }
 
@@ -277,4 +295,10 @@ final class Shield: ObservableObject {
         guard list != nil else { return }
         for controller in controllers { set(controller, on: enabled, again: true) }
     }
+}
+
+/// The uBlock lists one page's controller was given, to take back later.
+final class UBlockHeld {
+    let lists: [WKContentRuleList]
+    init(_ lists: [WKContentRuleList]) { self.lists = lists }
 }

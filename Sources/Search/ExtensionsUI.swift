@@ -100,6 +100,8 @@ struct ExtensionsPage: View {
                 FromSafariApps(extensions: extensions)
 
                 ManifestV2(extensions: extensions)
+
+                UBlockCard()
             }
         }
 
@@ -190,6 +192,33 @@ struct ExtensionsPage: View {
                 }
             }
             .onChange(of: on) { _, now in Store.settings.set(now, forKey: Crx.mv2Key) }
+        }
+    }
+
+    /// uBlock for WebKit (hark/mv2-support): uBlock Origin's own filter
+    /// lists, compiled natively. Off unless turned on.
+    private struct UBlockCard: View {
+        @ObservedObject private var ublock = UBlock.shared
+        @State private var on = UBlock.on
+
+        var body: some View {
+            Card {
+                VStack(spacing: 0) {
+                    Line("uBlock for WebKit", "uBlock Origin's default filter lists (uBO filters, EasyList, EasyPrivacy, Peter Lowe, URLhaus and more), blocking in WebKit itself, before a request is made. Follows the ad blocker's switch and its off-for-this-site. Status: \(ublock.status)") {
+                        Switch(on: $on)
+                    }
+                    if on {
+                        Rule()
+                        Line("Update the lists now", "\(ublock.stats["network", default: 0]) network rules, \(ublock.stats["cosmetic-generic", default: 0] + ublock.stats["cosmetic-specific", default: 0]) hiding rules, \(ublock.stats["procedural", default: 0]) procedural, \(ublock.stats["scriptlet", default: 0]) scriptlets. Checked every 6 hours, fetched when 4 days old.") {
+                            Pill("Update") { ublock.refresh(force: true) }
+                        }
+                    }
+                }
+            }
+            .onChange(of: on) { _, now in
+                Store.settings.set(now, forKey: UBlock.key)
+                if now { ublock.start() } else { ublock.stop() }
+            }
         }
     }
 

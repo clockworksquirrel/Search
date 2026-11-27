@@ -6505,6 +6505,16 @@ final class Bench {
                     "size": [Double(size.width), Double(size.height)],
                     "least": [Double(StylePanel.least.width), Double(StylePanel.least.height)]])
 
+        case "ublock":
+            // uBlock for WebKit (hark/mv2-support): status, and "action": "on" | "off" | "refresh".
+            switch request["action"] as? String {
+            case "on": Store.settings.set(true, forKey: UBlock.key); UBlock.shared.start()
+            case "off": Store.settings.set(false, forKey: UBlock.key); UBlock.shared.stop()
+            case "refresh": UBlock.shared.refresh(force: true)
+            default: break
+            }
+            answer(["on": UBlock.on, "status": UBlock.shared.status, "lists": UBlock.shared.lists.count, "stats": UBlock.shared.stats])
+
         case "extensions", "ext-add", "ext-crx", "ext-crxfile", "ext-fetches", "ext-folder", "ext-safari", "ext-press", "ext-remove", "ext-reload", "ext-page", "ext-popup", "ext-menu", "ext-pin", "ext-shot", "ext-answer", "ext-check", "ext-enable", "ext-private", "ext-sites", "capture", "capture-stop":
             guard #available(macOS 15.4, *) else {
                 answer(["error": "extensions need macOS 15.4"])
