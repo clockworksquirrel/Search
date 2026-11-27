@@ -98,6 +98,8 @@ struct ExtensionsPage: View {
                 }
 
                 FromSafariApps(extensions: extensions)
+
+                ManifestV2(extensions: extensions)
             }
         }
 
@@ -153,6 +155,41 @@ struct ExtensionsPage: View {
                 let all = SafariApps.scan()
                 await MainActor.run { found = all }
             }
+        }
+    }
+
+    /// Manifest V2 extensions (local branch hark/mv2-support), off unless
+    /// you turn it on. WebKit runs them; the Chrome Web Store no longer
+    /// hands them out, so this opens the two other ways in: Microsoft Edge
+    /// Add-ons links and signed .crx files.
+    @available(macOS 15.4, *)
+    private struct ManifestV2: View {
+        @ObservedObject var extensions: Extensions
+        @State private var on = Crx.mv2Sources
+
+        var body: some View {
+            Card {
+                VStack(spacing: 0) {
+                    Line("Manifest V2 extensions", "Older extensions the Chrome Web Store took down. Paste a Microsoft Edge Add-ons link above, press Add on an Edge Add-ons page, or install a signed .crx file. Request blocking (webRequestBlocking) still can't work on WebKit.") {
+                        Switch(on: $on)
+                    }
+                    if on {
+                        Rule()
+                        Line("Install a .crx file", "Checked against its developer's signature, like a store download. Doesn't update itself.") {
+                            Pill("Choose…") { extensions.installCRXFile() }
+                        }
+                        Rule()
+                        Line("Microsoft Edge Add-ons", "Many Manifest V2 extensions are still listed there, with updates.") {
+                            Pill("Open") {
+                                if let url = URL(string: "https://microsoftedge.microsoft.com/addons/Microsoft-Edge-Extensions-Home") {
+                                    extensions.browser?.open(url, foreground: true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .onChange(of: on) { _, now in Store.settings.set(now, forKey: Crx.mv2Key) }
         }
     }
 
@@ -305,7 +342,8 @@ struct ExtensionsPage: View {
         }
 
         private func detail(_ context: WKWebExtensionContext?) -> String {
-            var parts = ["Version \(item.version)", item.fromStore ? "Chrome Web Store" : folder]
+            var parts = ["Version \(item.version)", item.fromStore ? (item.crxSource == .edge ? "Edge Add-ons" : "Chrome Web Store") : (item.source == nil && !item.id.hasPrefix("local-") ? "From a .crx file" : folder)]
+            if item.manifestVersion == 2 { parts.append("Manifest V2") }
             if let held = item.heldUpdate { parts.append("update \(held) waiting for your OK") }
             if item.enabled, context == nil, extensions.notStarted[item.id] == nil { parts.append("couldn't start") }
             if extensions.newTabPageID == item.id {
@@ -456,7 +494,7 @@ struct StoreOffer: View {
         var body: some View {
             // Only where the page's own "Add to Search" isn't in place — a
             // store that has changed its markup still gets a way in.
-            if let url = tab.address, let id = Crx.storeID(of: url),
+            if let url = tab.address, let id = Crx.storeID(of: url) ?? (Crx.mv2Sources ? Crx.edgeID(of: url) : nil),
                tab.storePlaced != id, !extensions.installed.contains(where: { $0.id == id }) {
                 HStack(spacing: 12) {
                     Image(systemName: "puzzlepiece.extension")
@@ -468,7 +506,7 @@ struct StoreOffer: View {
                     if extensions.busy.contains(id) {
                         Ring(size: 10)
                     } else {
-                        Button("Add") { extensions.install(from: id) }
+                        Button("Add") { extensions.install(from: Crx.edgeID(of: url) != nil ? url.absoluteString : id) }
                             .buttonStyle(.plain)
                             .font(.system(size: 12))
                             .foregroundStyle(Palette.ground)

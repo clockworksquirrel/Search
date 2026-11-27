@@ -18,7 +18,7 @@ import Security
 
 enum Crx {
     enum Refused: LocalizedError {
-        case notAnID, download(Int), empty, notCrx, unsignedOrWrong, unpack, theme
+        case notAnID, download(Int), empty, notCrx, unsignedOrWrong, unpack, theme, goneFromChromeStore, edgeOff
 
         var errorDescription: String? {
             switch self {
@@ -28,6 +28,8 @@ enum Crx {
             case .notCrx: return "What came back isn't a Chrome extension"
             case .unsignedOrWrong: return "The extension's signature doesn't hold up"
             case .unpack: return "The extension couldn't be unpacked"
+            case .goneFromChromeStore: return "The Chrome Web Store no longer hands this one out. Manifest V2 extensions were taken down there; paste its Microsoft Edge Add-ons link instead, or install its .crx file (Settings › Extensions › Manifest V2 extensions)"
+            case .edgeOff: return "Turn on Settings › Extensions › Manifest V2 extensions to add from Microsoft Edge Add-ons"
             case .theme: return "Chrome themes aren't supported in Search. Colour a space from its menu › Colour…, or choose a new tab's picture in Settings › Themes"
             }
         }
@@ -51,6 +53,60 @@ enum Crx {
     /// in a field did nothing while it was locked (#685). Kept at Chrome's
     /// stable version (156 on 24 Oct 2026); look again every few releases.
     static let chromeVersion = "156.0.0.0"
+
+    // MARK: - Manifest V2 sources (local branch hark/mv2-support)
+    //
+    // WebKit's extension engine runs Manifest V2 extensions, persistent
+    // background pages included (Safari still supports them on macOS). What
+    // stops one reaching Search is distribution: the Chrome Web Store has
+    // taken Manifest V2 listings down and answers 204, with nothing, for them
+    // (uBlock Origin's cjpalhdlnbpafiamejdnhcphjbkeiagm among them), whatever
+    // Chrome version is named. Microsoft Edge Add-ons still serves many as
+    // signed CRX3 packages, and developers publish .crx files of their own.
+    // Both are behind one switch, off by default.
+
+    /// Where an extension comes from, and so where its updates are asked for.
+    enum Source: String, Codable {
+        case chrome, edge
+    }
+
+    static let mv2Key = "extensions.mv2Sources"
+    /// Settings › Extensions › Manifest V2 extensions.
+    static var mv2Sources: Bool { Store.settings.bool(forKey: mv2Key) }
+
+    static let edgeBase = "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+    private static let edgeDetailExpression = try! NSRegularExpression(pattern: #"^/addons/detail/(?:[^/]+/)?([a-p]{32})(?:/.*)?$"#)
+
+    /// The extension an Edge Add-ons page is about, like `storeID(of:)`.
+    static func edgeID(of url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
+              url.host()?.lowercased() == "microsoftedge.microsoft.com" else { return nil }
+        let path = url.path
+        guard let match = edgeDetailExpression.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)),
+              let found = Range(match.range(at: 1), in: path)
+        else { return nil }
+        return String(path[found])
+    }
+
+    /// Text pasted in Settings: an Edge Add-ons link, or anything else.
+    static func source(in text: String) -> Source {
+        text.lowercased().contains("microsoftedge.microsoft.com") ? .edge : .chrome
+    }
+
+    /// The id a CRX3 file says it is, read from its signed header. Only a
+    /// claim until `verifiedZip(_:id:)` has checked the developer's
+    /// signature against it, which is what installing a file does.
+    static func claimedID(_ crx: Data) throws -> String {
+        let bytes = [UInt8](crx)
+        guard bytes.count > 12, Array(bytes[0..<4]) == Array("Cr24".utf8), le32(bytes, 4) == 3 else { throw Refused.notCrx }
+        let headerSize = Int(le32(bytes, 8))
+        guard 12 + headerSize <= bytes.count else { throw Refused.notCrx }
+        let fields = protobuf(Array(bytes[12..<(12 + headerSize)]))
+        guard let signed = fields.first(where: { $0.0 == 10000 })?.1,
+              let crxID = protobuf(signed).first(where: { $0.0 == 1 })?.1, crxID.count == 16
+        else { throw Refused.unsignedOrWrong }
+        return letters(crxID)
+    }
 
     /// The id Chrome gives a folder loaded unpacked, from its real path:
     /// native messaging hosts shipped for such a folder list this id. The
@@ -98,8 +154,8 @@ enum Crx {
         return String(path[found])
     }
 
-    static func downloadURL(for id: String) -> URL {
-        var parts = URLComponents(string: "https://clients2.google.com/service/update2/crx")!
+    static func downloadURL(for id: String, from source: Source = .chrome) -> URL {
+        var parts = URLComponents(string: source == .edge ? edgeBase : "https://clients2.google.com/service/update2/crx")!
         parts.queryItems = [
             URLQueryItem(name: "response", value: "redirect"),
             URLQueryItem(name: "prodversion", value: chromeVersion),
@@ -160,8 +216,8 @@ enum Crx {
     /// (the bench's ext-check), to see a failed check retried.
     static var updateBase = "https://clients2.google.com/service/update2/crx"
 
-    static func fetch(_ id: String) async throws -> Data {
-        var request = URLRequest(url: downloadURL(for: id))
+    static func fetch(_ id: String, from source: Source = .chrome) async throws -> Data {
+        var request = URLRequest(url: downloadURL(for: id, from: source))
         request.timeoutInterval = 60
         // Not URLSession.shared, which takes no configuration and so could
         // never be proxied: the Web Store would name every extension you add.
@@ -169,7 +225,7 @@ enum Crx {
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw Refused.download(http.statusCode)
         }
-        guard !data.isEmpty else { throw Refused.empty }
+        guard !data.isEmpty else { throw source == .chrome && mv2Sources ? Refused.goneFromChromeStore : Refused.empty }
         return data
     }
 

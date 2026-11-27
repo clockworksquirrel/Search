@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import WebKit
 import Combine
+import UniformTypeIdentifiers
 
 // Chrome extensions, on WebKit.
 //
@@ -45,6 +46,14 @@ struct Installed: Codable, Identifiable, Equatable {
     /// description of it): its version. Shown in Settings › Extensions until
     /// it is taken in, so one held can't go unseen (idea 1147).
     var heldUpdate: String? = nil
+    /// Where a store extension came from: nil for the Chrome Web Store,
+    /// "edge" for Microsoft Edge Add-ons (Crx.Source), whose updates are
+    /// asked of Edge's store. Optional, so older lists still read.
+    var store: String? = nil
+    /// Its manifest's "manifest_version", for the MV2 label in Settings.
+    var manifestVersion: Int? = nil
+
+    var crxSource: Crx.Source { store.flatMap(Crx.Source.init(rawValue:)) ?? .chrome }
 
     /// Whether Reload may copy from `source` under this id: a link put on
     /// the way since would bring in another folder, which has another id.
@@ -832,6 +841,11 @@ final class Extensions: NSObject, ObservableObject {
     /// `confirm: false` is for the bench in a test run only — there is no
     /// way to reach it from the real browser.
     func install(from text: String, confirm: Bool = true) {
+        let source = Crx.source(in: text)
+        if source == .edge, !Crx.mv2Sources {
+            browser?.announce(Crx.Refused.edgeOff.localizedDescription)
+            return
+        }
         guard let id = Crx.id(in: text) else {
             browser?.announce(Crx.Refused.notAnID.localizedDescription)
             return
@@ -840,7 +854,7 @@ final class Extensions: NSObject, ObservableObject {
             browser?.announce("Already installed")
             return
         }
-        Task { await install(id: id, confirm: confirm) }
+        Task { await install(id: id, confirm: confirm, from: source) }
     }
 
     /// Test runs only: a store package already on disk (Tests/panel_lax.py),
@@ -863,7 +877,7 @@ final class Extensions: NSObject, ObservableObject {
     /// One from the store by its id, done — asked about, and installed or
     /// not — before it returns, so several brought over from another
     /// browser go one after another.
-    func install(id: String, confirm: Bool = true) async {
+    func install(id: String, confirm: Bool = true, from source: Crx.Source = .chrome) async {
         // A store id, and nothing else, goes into the request and the folder
         // names below, whoever called.
         guard id.count == 32, id.allSatisfy({ ("a"..."p").contains($0) }) else { return }
@@ -873,12 +887,12 @@ final class Extensions: NSObject, ObservableObject {
         let staged = Extensions.stagingFolder(for: id)
         defer { try? FileManager.default.removeItem(at: staged) }
         do {
-            let crx = try await Crx.fetch(id)
+            let crx = try await Crx.fetch(id, from: source)
             let zip = try Crx.verifiedZip(crx, id: id)
             let target = Extensions.folder(for: id)
             try Crx.unpack(zip, into: staged)
             try ExtensionShims.prepare(staged, fresh: true)
-            try await admit(staged, as: id, fromStore: true, finalFolder: target, confirm: confirm || !Store.testing)
+            try await admit(staged, as: id, fromStore: true, finalFolder: target, confirm: confirm || !Store.testing, store: source)
         } catch {
             browser?.announce(error.localizedDescription)
         }
@@ -894,6 +908,49 @@ final class Extensions: NSObject, ObservableObject {
         panel.message = "Choose the folder that holds the extension's manifest.json."
         guard panel.runModal() == .OK, let source = panel.url else { return }
         installFolder(at: source)
+    }
+
+    /// A packed extension (.crx) from disk, for Manifest V2 extensions the
+    /// Chrome Web Store no longer serves. Its developer's signature is
+    /// checked against the id its header claims, exactly as a store
+    /// download is; one that doesn't hold is refused. It gets no updates:
+    /// install a newer file over it by removing it first.
+    func installCRXFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [UTType(filenameExtension: "crx") ?? .data]
+        panel.prompt = "Install"
+        panel.message = "Choose a signed .crx extension package."
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        installCRXFile(at: file)
+    }
+
+    func installCRXFile(at file: URL, confirm: Bool = true) {
+        guard Crx.mv2Sources else {
+            browser?.announce("Turn on Settings › Extensions › Manifest V2 extensions to install a .crx file")
+            return
+        }
+        Task {
+            do {
+                let crx = try Data(contentsOf: file)
+                let id = try Crx.claimedID(crx)
+                guard !installed.contains(where: { $0.id == id }) else {
+                    browser?.announce("Already installed")
+                    return
+                }
+                guard busy.insert(id).inserted else { return }
+                defer { busy.remove(id) }
+                let staged = Extensions.stagingFolder(for: id)
+                defer { try? FileManager.default.removeItem(at: staged) }
+                let zip = try Crx.verifiedZip(crx, id: id)
+                try Crx.unpack(zip, into: staged)
+                try ExtensionShims.prepare(staged, fresh: true)
+                try await admit(staged, as: id, fromStore: false, finalFolder: Extensions.folder(for: id), confirm: confirm || !Store.testing)
+            } catch {
+                browser?.announce("Couldn't install the extension: \(error.localizedDescription)")
+            }
+        }
     }
 
     func installFolder(at source: URL, confirm: Bool = true, fromApp: String? = nil) {
@@ -1174,7 +1231,7 @@ final class Extensions: NSObject, ObservableObject {
 
     /// Reads what was unpacked, asks, and — on yes — moves it into place and
     /// loads it. On no, nothing is left behind.
-    private func admit(_ staged: URL, as id: String, fromStore: Bool, finalFolder: URL, confirm: Bool = true, source: URL? = nil, fromApp: String? = nil) async throws {
+    private func admit(_ staged: URL, as id: String, fromStore: Bool, finalFolder: URL, confirm: Bool = true, source: URL? = nil, fromApp: String? = nil, store: Crx.Source = .chrome) async throws {
         guard !Crx.isTheme(staged) else { throw Crx.Refused.theme }
         let found = try await WKWebExtension(resourceBaseURL: staged)
         let name = found.displayName ?? id
@@ -1190,7 +1247,9 @@ final class Extensions: NSObject, ObservableObject {
             id: id, name: name, version: found.version ?? "?", enabled: true, fromStore: fromStore,
             permissions: permissions,
             source: source?.path,
-            fromApp: fromApp
+            fromApp: fromApp,
+            store: store == .chrome ? nil : store.rawValue,
+            manifestVersion: found.manifest["manifest_version"] as? Int
         )
         installed.removeAll { $0.id == id }
         installed.append(item)
@@ -1468,7 +1527,8 @@ final class Extensions: NSObject, ObservableObject {
         guard updating.insert(item.id).inserted else { return true }
         var handedOn = false
         defer { if !handedOn { updating.remove(item.id) } }
-        guard let request = Crx.updateCheckRequest(id: item.id, version: item.version),
+        guard let request = Crx.updateCheckRequest(id: item.id, version: item.version,
+                                                    base: item.crxSource == .edge ? Crx.edgeBase : Crx.updateBase),
               let (data, response) = try? await ProxyNetwork.session.data(for: request),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
               let xml = String(data: data, encoding: .utf8),
@@ -1493,7 +1553,7 @@ final class Extensions: NSObject, ObservableObject {
         var keepStaged = false
         defer { if !keepStaged { try? FileManager.default.removeItem(at: staged) } }
         do {
-            let zip = try Crx.verifiedZip(try await Crx.fetch(item.id), id: item.id)
+            let zip = try Crx.verifiedZip(try await Crx.fetch(item.id, from: item.crxSource), id: item.id)
             try Crx.unpack(zip, into: staged)
             try ExtensionShims.prepare(staged, fresh: true)
             let found = try await WKWebExtension(resourceBaseURL: staged)
