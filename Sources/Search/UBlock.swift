@@ -440,27 +440,56 @@ final class UBlock: ObservableObject {
         guard let store = WKContentRuleListStore.default() else { working = false; status = "no rule store"; return }
         status = "compiling"
         let groups = result.networkShards + [result.cosmetic]
-        var made: [WKContentRuleList?] = Array(repeating: nil, count: groups.count)
+        var made: [[WKContentRuleList]] = Array(repeating: [], count: groups.count)
         var left = groups.count
         var failures: [String] = []
         for (index, rules) in groups.enumerated() {
-            guard let data = try? JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys]),
-                  let json = String(data: data, encoding: .utf8) else { left -= 1; continue }
-            let hash = SHA256.hash(data: data).prefix(12).map { String(format: "%02x", $0) }.joined()
-            let identifier = "ublock-\(index)-\(hash)"
-            store.lookUpContentRuleList(forIdentifier: identifier) { found, _ in
-                MainActor.assumeIsolated {
-                    if let found {
-                        made[index] = found; left -= 1
-                        if left == 0 { UBlock.shared.ready(made, failures: failures, store: store) }
-                        return
-                    }
-                    store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json) { list, error in
-                        MainActor.assumeIsolated {
-                            made[index] = list
-                            if let error { failures.append("list \(index): \(error.localizedDescription)") }
-                            left -= 1
-                            if left == 0 { UBlock.shared.ready(made, failures: failures, store: store) }
+            compileSplitting(rules, tag: "\(index)", store: store, dropped: &failures) { lists, bad in
+                made[index] = lists
+                failures.append(contentsOf: bad)
+                left -= 1
+                if left == 0 { UBlock.shared.ready(made.flatMap { $0 }, failures: failures, store: store) }
+            }
+        }
+    }
+
+    /// Compile a rule array; when WebKit rejects it, split in halves until the
+    /// single rejected rules are isolated and dropped, so one bad rule never
+    /// loses a list.
+    private func compileSplitting(_ rules: [[String: Any]], tag: String, store: WKContentRuleListStore,
+                                  dropped: inout [String], done: @escaping @MainActor ([WKContentRuleList], [String]) -> Void) {
+        guard !rules.isEmpty else { done([], []); return }
+        guard let data = try? JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else { done([], []); return }
+        let hash = SHA256.hash(data: data).prefix(12).map { String(format: "%02x", $0) }.joined()
+        let identifier = "ublock-\(tag)-\(hash)"
+        store.lookUpContentRuleList(forIdentifier: identifier) { found, _ in
+            MainActor.assumeIsolated {
+                if let found { done([found], []); return }
+                store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json) { list, error in
+                    MainActor.assumeIsolated {
+                        if let list { done([list], []); return }
+                        if rules.count == 1 {
+                            let text = (try? JSONSerialization.data(withJSONObject: rules[0]))
+                                .flatMap { String(data: $0, encoding: .utf8) } ?? "?"
+                            NSLog("uBlock: dropped rejected rule %@", text)
+                            done([], ["dropped 1 rule: " + text.prefix(160)])
+                            return
+                        }
+                        let mid = rules.count / 2
+                        var parts: [[WKContentRuleList]] = [[], []]
+                        var bad: [String] = []
+                        var pending = 2
+                        var scratch: [String] = []
+                        let finish: @MainActor () -> Void = {
+                            pending -= 1
+                            if pending == 0 { done(parts[0] + parts[1], bad) }
+                        }
+                        self.compileSplitting(Array(rules[..<mid]), tag: tag + "a", store: store, dropped: &scratch) { l, b in
+                            parts[0] = l; bad += b; finish()
+                        }
+                        self.compileSplitting(Array(rules[mid...]), tag: tag + "b", store: store, dropped: &scratch) { l, b in
+                            parts[1] = l; bad += b; finish()
                         }
                     }
                 }
@@ -468,9 +497,9 @@ final class UBlock: ObservableObject {
         }
     }
 
-    private func ready(_ made: [WKContentRuleList?], failures: [String], store: WKContentRuleListStore) {
+    private func ready(_ made: [WKContentRuleList], failures: [String], store: WKContentRuleListStore) {
         working = false
-        lists = made.compactMap { $0 }
+        lists = made
         status = failures.isEmpty ? "on: \(lists.count) lists" : "on, with trouble: " + failures.joined(separator: "; ")
         NSLog("uBlock: %@ %@", status, String(describing: stats))
         Shield.shared.reapply()

@@ -91,9 +91,13 @@ the same way they did on d3ward's page):
   cosmetic: adsbygoogle and #ad_300x250 hidden, .ad-banner shown; cnn 250 -> 94
   requests, forbes 111 -> 96, speedtest 34 -> 24, 0 ad requests on all three.
 
-## Next steps (in order)
+## Update 2026-11-27 11:50 ET
 
-1. Fix shard 0: find the rule(s) WebKit rejects. Fastest: write each shard's JSON
+Step 1 DONE: install() now bisects a rejected shard and drops only the bad rule. Only 1 rule was bad (a $header=server:/regex/ filter whose option leaked into the url-filter; parser should skip $header). All 21 lists compile. d3ward 95/131 (was 91), shield alone 32, none 10. Cosmetic: #ad_300x250 hidden, .ad-banner still shown.
+
+## Next steps (in order; step 1 done)
+
+1. (done) Fix shard 0: find the rule(s) WebKit rejects. Fastest: write each shard's JSON
    to `<support>/uBlock/shard-N.json` (debug), then bisect-compile with a tiny
    Swift/JS harness, or compile per rule in batches of 1000. Likely suspects:
    regex filters with characters WebKit's subset rejects (e.g. `\/`, `^` inside,
