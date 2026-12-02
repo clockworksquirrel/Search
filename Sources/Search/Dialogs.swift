@@ -275,10 +275,24 @@ extension Browser {
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        if SecTrustEvaluateWithError(trust, nil) {
-            completionHandler(.performDefaultHandling, nil)
-            return
+        // Checked away from the main thread: the check may go to the network
+        // (a missing intermediate, revocation) and wait on trustd, and a page
+        // like Gmail or YouTube opens dozens of connections as it loads, each
+        // one asking. On the main thread every wait was the window's.
+        Dialogs.evaluate(trust) { [weak self] trusted in
+            if trusted { return completionHandler(.performDefaultHandling, nil) }
+            guard let self else { return completionHandler(.cancelAuthenticationChallenge, nil) }
+            self.untrusted(webView, challenge, trust, completionHandler)
         }
+    }
+
+    /// A certificate the system doesn't hold up (see `trust`).
+    private func untrusted(
+        _ webView: WKWebView,
+        _ challenge: URLAuthenticationChallenge,
+        _ trust: SecTrust,
+        _ completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
         let host = challenge.protectionSpace.host.lowercased()
         // The exact certificate that was shown, not the site: another bad one
         // on the same name asks again.
@@ -296,22 +310,45 @@ extension Browser {
             return
         }
         // Over its own tab only, as a page's own questions are (see ask).
-        ask(from: webView, show: {
-            let alert = NSAlert()
-            alert.messageText = "\(host) can't prove who it is"
-            alert.informativeText = "Its certificate isn't trusted by this Mac. Someone could be reading what you send. Continue only if you know why it looks like this."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Go Back")
-            alert.addButton(withTitle: "Continue Anyway")
-            Dialogs.show(alert, over: webView) { answer in
-                guard answer == .alertSecondButtonReturn else {
-                    completionHandler(.cancelAuthenticationChallenge, nil)
-                    return
+        // Always the same question, whatever the network: a name it could
+        // be told to soften the wording for is a name a network in the
+        // middle chooses, so none is (#1990).
+        func question() {
+            ask(from: webView, show: {
+                let alert = NSAlert()
+                alert.messageText = "\(host) can't prove who it is"
+                alert.informativeText = "Its certificate isn't trusted by this Mac. Someone could be reading what you send. Continue only if you know why it looks like this."
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "Go Back")
+                alert.addButton(withTitle: "Continue Anyway")
+                Dialogs.show(alert, over: webView) { answer in
+                    guard answer == .alertSecondButtonReturn else {
+                        completionHandler(.cancelAuthenticationChallenge, nil)
+                        return
+                    }
+                    Dialogs.excused.insert(excuse)
+                    completionHandler(.useCredential, URLCredential(trust: trust))
                 }
-                Dialogs.excused.insert(excuse)
-                completionHandler(.useCredential, URLCredential(trust: trust))
+            }, drop: { completionHandler(.cancelAuthenticationChallenge, nil) })
+        }
+        // Wi-Fi that wants a sign-in answers every https name with a
+        // certificate of its own, and "can't prove who it is" over google.com
+        // is the wrong thing to say about that. Asked first (and only with
+        // Wi-Fi sign-in on): if a sign-in network is what this is, the page is
+        // let go and the bar at the foot of the window says what to do. The
+        // sign-in's own name, and local and private ones, still get the question.
+        guard CaptivePortal.shared.isOn, CaptivePortal.shared.mayBeIntercepted(host) else {
+            question()
+            return
+        }
+        Task { @MainActor in
+            if await CaptivePortal.shared.confirm() {
+                tab.failure = "This Wi-Fi needs you to sign in first."
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            } else {
+                question()
             }
-        }, drop: { completionHandler(.cancelAuthenticationChallenge, nil) })
+        }
     }
 
     /// A site behind a name and a password — a staging server, a router. One
@@ -329,45 +366,73 @@ extension Browser {
         // question over the page you are looking at, where it would pass for
         // that page's. It waits for its own tab, as a page's questions do.
         ask(from: webView, show: { [weak self] in
-            self?.askSignIn(webView, challenge, completionHandler)
+            guard let self else { return completionHandler(.cancelAuthenticationChallenge, nil) }
+            let key = self.httpAuthSpace(for: webView, challenge: challenge)
+            let kept = key.flatMap { Vault.kept(forHTTP: $0).first }
+            let fill: (Bool) -> Void = { [weak self] allowed in
+                guard let self, self.httpAuthSpace(for: webView, challenge: challenge) == key else {
+                    return completionHandler(.cancelAuthenticationChallenge, nil)
+                }
+                let saved = allowed ? key.flatMap { Vault.httpCredential(for: $0) } : nil
+                self.askSignIn(webView, challenge, saved: saved, rememberedUser: kept?.user, completionHandler)
+            }
+            if kept != nil, self.prefs.asksBeforeFilling {
+                Vault.FillProof.ask(challenge.protectionSpace.host, shy: false, fill)
+            } else {
+                fill(true)
+            }
         }, drop: { completionHandler(.cancelAuthenticationChallenge, nil) })
+    }
+
+    private func httpAuthSpace(for webView: WKWebView, challenge: URLAuthenticationChallenge) -> HTTPAuthSpace? {
+        // Filled and remembered only for the page you asked for, as trust()
+        // judges it: a picture or a frame from another server asking gets
+        // the plain prompt, with Remember off.
+        guard webView.configuration.websiteDataStore.isPersistent,
+              let tab = popupTab(for: webView), !tab.shy, !tab.agent,
+              HTTPAuthentication.forPage(tab.address?.host() ?? tab.pending?.host(), asking: challenge.protectionSpace.host)
+        else { return nil }
+        return HTTPAuthSpace(challenge.protectionSpace)
     }
 
     private func askSignIn(
         _ webView: WKWebView,
         _ challenge: URLAuthenticationChallenge,
+        saved: HTTPAuthCredential?,
+        rememberedUser: String?,
         _ completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        let space = challenge.protectionSpace
-        let alert = NSAlert()
-        alert.messageText = "\(space.host) asks you to sign in"
-        alert.informativeText = space.realm.map { "“\($0)”" } ?? "The site wants a name and a password."
-        if challenge.previousFailureCount > 0 {
-            alert.informativeText += "\nThat wasn't accepted — try again."
+        let key = httpAuthSpace(for: webView, challenge: challenge)
+        let prompt = HTTPAuthPrompt(space: challenge.protectionSpace, failures: challenge.previousFailureCount, canRemember: key != nil)
+        prompt.name.stringValue = challenge.proposedCredential?.user ?? ""
+        if let rememberedUser {
+            prompt.remember.state = .on
+            if prompt.name.stringValue.isEmpty { prompt.name.stringValue = rememberedUser }
         }
-        alert.addButton(withTitle: "Sign In")
-        alert.addButton(withTitle: "Cancel")
-
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 56))
-        let name = NSTextField(frame: NSRect(x: 0, y: 32, width: 260, height: 24))
-        name.placeholderString = "Name"
-        let pass = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        pass.placeholderString = "Password"
-        name.nextKeyView = pass
-        box.addSubview(name)
-        box.addSubview(pass)
-        alert.accessoryView = box
-        alert.window.initialFirstResponder = name
-
-        Dialogs.show(alert, over: webView) { answer in
+        if let saved {
+            prompt.name.stringValue = saved.user
+            prompt.password.stringValue = saved.password
+        }
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] answer in
             guard answer == .alertFirstButtonReturn else {
                 completionHandler(.cancelAuthenticationChallenge, nil)
                 return
             }
-            completionHandler(
-                .useCredential,
-                URLCredential(user: name.stringValue, password: pass.stringValue, persistence: .forSession)
-            )
+            let credential = prompt.credential
+            if let key, self?.httpAuthSpace(for: webView, challenge: challenge) == key {
+                if HTTPAuthentication.submit(credential, for: key, remember: prompt.remember.state == .on,
+                                             remembered: rememberedUser) {
+                    self?.relist()
+                } else {
+                    self?.announce("The keychain couldn't update this sign-in. It will be used for this session.")
+                }
+            }
+            completionHandler(.useCredential, credential.credential)
+        }
+        if Store.testing, let answer = HTTPAuthPrompt.answerInTest {
+            answer(prompt, finish)
+        } else {
+            Dialogs.show(prompt.alert, over: webView, then: finish)
         }
     }
 
@@ -398,6 +463,7 @@ extension Browser {
     private func pageProcessEnded(_ webView: WKWebView, _ end: PageEnd) {
         cancelDisplay(for: webView)
         if let asking = certificateTab(for: webView) { dropCertificateAsks(for: asking.id) }
+        if let any = anyTab(for: webView) { clearPictureInPicture(for: any) }
         guard let tab = tab(for: webView) else { return }
         dropQuestions(for: tab.id)
         let host = tab.address?.host() ?? ""
@@ -424,6 +490,26 @@ enum Dialogs {
     /// Bad certificates that were accepted, each with its site, for this
     /// launch only. See `excuse`.
     static var excused = Set<String>()
+
+    /// Where a site's certificate is checked: never the main thread, which
+    /// Apple's own documentation warns against, since the check can wait on
+    /// the network.
+    private static let trustQueue = DispatchQueue(label: "Search.trust", qos: .userInitiated, attributes: .concurrent)
+
+    /// For tests: whether the last check ran on the main thread.
+    nonisolated(unsafe) static var lastCheckOnMain: Bool?
+
+    /// Whether the system trusts `trust`, checked on `trustQueue`, answered
+    /// on the main thread.
+    static func evaluate(_ trust: SecTrust, then answer: @escaping @MainActor (Bool) -> Void) {
+        nonisolated(unsafe) let trust = trust
+        nonisolated(unsafe) let answer = answer
+        trustQueue.async {
+            lastCheckOnMain = Thread.isMainThread
+            let trusted = SecTrustEvaluateWithError(trust, nil)
+            DispatchQueue.main.async { MainActor.assumeIsolated { answer(trusted) } }
+        }
+    }
 
     /// A site and the SHA-256 of the leaf certificate it showed.
     static func excuse(_ host: String, _ trust: SecTrust) -> String {

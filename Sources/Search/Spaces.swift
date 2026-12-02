@@ -123,7 +123,7 @@ enum Spaces {
     /// made on the spot if there is no list yet. The first space is the
     /// profile's home, not necessarily the leftmost one: it can be moved.
     static func read() -> [Space] {
-        let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Space].self, from: $0) } ?? []
+        let saved = saved()
         guard !saved.isEmpty else { return [Space.first()] }
         var foundHome = false
         var spaces = saved.compactMap { space -> Space? in
@@ -152,11 +152,23 @@ enum Spaces {
     /// One profile's spaces in their saved order: what a window of that
     /// profile shows, and all it shows.
     static func read(profile: UUID) -> [Space] {
-        let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Space].self, from: $0) } ?? []
+        let saved = saved()
         let mine = read().filter { $0.profileID == profile }
         guard !keepsOrder(in: saved) else { return mine }
         let home = home(of: profile, or: mine.first?.id)
         return mine.filter { $0.id == home } + mine.filter { $0.id != home }
+    }
+
+    /// spaces.json as it is. One that is there but doesn't read is not no
+    /// spaces (idea 1458): read as none, every space but the first was gone
+    /// from every window, the next write of the list made that so for
+    /// good, and sync carried it to every device. It is set aside and the
+    /// newest copy kept that reads (Backups) put back in its place.
+    private static func saved() -> [Space] {
+        guard let data = try? Data(contentsOf: file) else { return [] }
+        if let list = try? JSONDecoder().decode([Space].self, from: data) { return list }
+        let kept = Store.recover(file) { (try? JSONDecoder().decode([Space].self, from: $0)) != nil }
+        return kept.flatMap { try? JSONDecoder().decode([Space].self, from: $0) } ?? []
     }
 
     /// Whether a spaces.json carries the user's order. A move made now marks
@@ -185,7 +197,8 @@ enum Spaces {
     static func write(_ spaces: [Space]) {
         guard let data = try? JSONEncoder().encode(spaces) else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: file, options: .atomic)
+        Backups.before(replacing: file, with: data.count)
+        if (try? data.write(to: file, options: .atomic)) != nil { Backups.wrote(file, data) }
         MainActor.assumeIsolated { known = Dictionary(spaces.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) }
         // Every window's list follows (see Browser.init).
         NotificationCenter.default.post(name: changed, object: spaces)
@@ -326,6 +339,8 @@ enum Spaces {
     /// it go: a space's own, or a profile's (see Profiles.delete).
     /// `store`: nil for one never opened this run, removed by its id alone.
     @MainActor static func eraseStore(_ store: WKWebsiteDataStore?, id: UUID) {
+        // Its saved session cookies, by id: the store may never have been opened.
+        SessionCookies.forget(identifier: id)
         if let store {
             guard store !== Store.websites else { return }
             Browsers.all.first?.forgetDownloads(of: store)
@@ -345,7 +360,15 @@ enum Spaces {
 
     /// Every store of a deleted space that is still there, tried again.
     @MainActor static func sweep() {
-        for text in Store.settings.stringArray(forKey: "spaces.erasing") ?? [] {
+        let pending = Store.settings.stringArray(forKey: "spaces.erasing") ?? []
+        guard !pending.isEmpty else { return }
+        // WebKit's removal answers on its main run loop, which only its own
+        // objects set up: asked first thing in a run — a deleted profile's
+        // store never opened, or what the last run left at launch — it
+        // crashed the app (EXC_BAD_ACCESS in RunLoop::dispatch). A store
+        // kept in memory only sets it up, and writes nothing.
+        _ = WKWebsiteDataStore.nonPersistent()
+        for text in pending {
             guard let id = UUID(uuidString: text) else { continue }
             Task { @MainActor in
                 do { try await WKWebsiteDataStore.remove(forIdentifier: id) } catch {
@@ -364,12 +387,33 @@ enum Spaces {
 /// A space's row of tabs while another space is on screen.
 struct Parked {
     var tabs: [Tab]
-    var active: Tab.ID?
+    var active: Tab.ID? { didSet { inferredSelection = false } }
     var splits: [TabSplit] = []
     /// Its groups, as its file has them: kept here so that writing the row,
     /// or coming back to the space, doesn't read and decode the file again
     /// on the main thread. Nil when unknown, for the file to say.
     var groups: [TabGroup]? = nil
+
+    /// An empty session preloaded before its first visit has no user selection.
+    private(set) var inferredSelection = false
+
+    @MainActor mutating func setEmptySessionSelection(reusingPins: Bool) {
+        active = reusingPins ? nil : (tabs.first { $0.pin == nil } ?? tabs.first)?.id
+        inferredSelection = true
+    }
+
+    mutating func replaceTab(at index: Int, with tab: Tab) {
+        let old = tabs[index].id
+        tabs[index] = tab
+        if active == old {
+            let inferred = inferredSelection
+            active = tab.id
+            inferredSelection = inferred
+        }
+        for i in splits.indices where splits[i].contains(old) {
+            splits[i].replace(old, with: tab.id)
+        }
+    }
 
     /// The row as it is drawn while it passes during a swipe between spaces,
     /// the same way it is drawn on screen: each group under its heading,
@@ -421,7 +465,7 @@ extension Browser {
     /// profile shown. None with spaces off, and while a new one is being
     /// made, as the dot has.
     var wash: SpaceLook? {
-        prefs.usesSpaces && !makingSpace ? washSpace.look : nil
+        showsSpaces && !makingSpace ? washSpace.look : nil
     }
 
     /// How strongly the wash is drawn: the space on screen's strength.
@@ -453,7 +497,7 @@ extension Browser {
     func switchSpace(to id: UUID) {
         // Here now, or somewhere else after all: the wash goes by spaceID again.
         if spaceHeading != nil { spaceHeading = nil }
-        guard prefs.usesSpaces else { return }
+        guard showsSpaces else { return }
         if merges, !spaces.contains(where: { $0.id == id }), Spaces.known[id] != nil {
             Browsers.join(space: id, from: self)
             return
@@ -462,7 +506,8 @@ extension Browser {
     }
 
     func enter(_ id: UUID) {
-        guard let to = spaces.firstIndex(where: { $0.id == id }) else { return }
+        // The private window has no spaces to go to (see showsSpaces).
+        guard !privateWindow, let to = spaces.firstIndex(where: { $0.id == id }) else { return }
         // Which way the icon at the foot turns over: the way the spaces lie.
         // The card for a new space lies past the last one.
         let here = makingSpace ? spaces.count : (spaces.firstIndex { $0.id == spaceID } ?? 0)
@@ -477,10 +522,19 @@ extension Browser {
         // next space doesn't keep that page running out of sight.
         if prefs.peekStays, peekTab != nil { closePeek() }
         cancelTabEdit()
+        let reusePins = prefs.reusesSharedPins
+        if reusePins, parked[id] == nil { parked[id] = loadRow(id) }
+        if reusePins, sharesPinPages(in: spaceID) { sharedPinOwner = spaceID }
+        let livePins = reusablePins(for: parked[id]?.tabs ?? [], in: id)
         let returningVideo = parked[id].map { row in
             guard let active = row.active else { return false }
             let visible = prefs.splitView ? row.splits.first { $0.contains(active) }?.tabs ?? [active] : [active]
-            return visible.contains { $0 == floating || $0 == pictured }
+            return visible.contains { member in
+                let pin = row.tabs.first { $0.id == member }?.pinID
+                let live = pin.flatMap { livePins[$0]?.tab }
+                let arriving = live?.id ?? member
+                return arriving == floating || arriving == pictured || (live != nil && arriving == activeID)
+            }
         } ?? false
         if !returningVideo { leavingSpace() }
         // Off the main thread: the row is parked in memory just below, and
@@ -493,6 +547,13 @@ extension Browser {
         // stream keeps playing in the space you left, as it does in a tab
         // you left. ⌘⇧M, or its speaker, stops it.
         parked[spaceID] = Parked(tabs: tabs, active: activeID, splits: splits, groups: tabGroups)
+        // Exchange row entries so only one row owns the running page. Both
+        // spaces remember which pin was selected under its local tab ID.
+        if !livePins.isEmpty, var destination = parked[id] {
+            exchangePins(into: &destination, using: livePins)
+            parked[id] = destination
+        }
+        if reusePins, sharesPinPages(in: id) { sharedPinOwner = id }
         // Its loose rows, for the space coming in (see rowKey).
         let leaving = looseRow
 
@@ -533,12 +594,17 @@ extension Browser {
         // A row read from its file just now may hold tabs whose time ran out
         // while it wasn't in memory (see Closing.swift).
         closeLeftAlone()
+        // The pages that came along are this row's now, and its file still
+        // has the tabs they took the place of: written, a moment from now,
+        // so that a crash before the next change doesn't bring a pin back
+        // at the page this space last had for it.
+        if !livePins.isEmpty { writeSessionSoon() }
         askFocus()
         // Beside the space's icon when the tabs are on screen (SpaceDot);
         // folded away, or with the icon up beside the helm, at the bottom.
         // With a button per space there is no dot to say it: at the bottom.
         if !arrivedQuietly(at: id), prefs.showsSpaceButtons || folded && !peeking
-            || SideBar.doorsUp(prefs, width: prefs.columnWidth, fullScreen: fullScreen, spaces: SpaceButtons.count(prefs, spaces)) {
+            || SideBar.doorsUp(prefs, width: prefs.columnWidth, lightsAway: lightsAway, spaces: SpaceButtons.count(prefs, spaces)) {
             announce(space.name)
         }
     }
@@ -625,7 +691,7 @@ extension Browser {
     /// profile's with profiles in one window. Stops at the ends, as the
     /// swipe does (idea 761).
     func stepSpace(_ step: Int) {
-        guard prefs.usesSpaces else { return }
+        guard showsSpaces else { return }
         let list = everySpace
         let shown = spaceComing ?? spaceID
         guard let here = list.firstIndex(where: { $0.id == shown }) else { return }
@@ -637,20 +703,185 @@ extension Browser {
     /// (SpaceSwipe.bring). Taken at once, the column's whole row was made
     /// over before the rows could move, and the slide began late, with a
     /// jolt. Anything else, with Reduce Motion, or in a hidden window (whose
-    /// frames are never drawn, so the bench's), the space at once.
+    /// frames are never drawn, so the bench's), the space at once. Another
+    /// profile's space, with profiles in one window: its window in this
+    /// one's place at once, and its rows gliding in as a swipe's do
+    /// (SpaceSwipe.arrive).
     func goToSpace(_ id: UUID) {
         let shown = spaceComing ?? spaceID
-        guard prefs.usesSpaces, id != shown, !makingSpace, !Motion.reduced,
+        let glides = !Motion.reduced && (!NSApp.isHidden || SpaceSwipe.glidesHidden)
+        guard showsSpaces, id != shown, !makingSpace, glides,
               let to = spaces.firstIndex(where: { $0.id == id }),
-              let here = spaces.firstIndex(where: { $0.id == shown }),
-              !NSApp.isHidden || SpaceSwipe.glidesHidden
+              let here = spaces.firstIndex(where: { $0.id == shown })
         else {
             SpaceSwipe.shared.land(self)
-            return switchSpace(to: id)
+            let list = glides ? everySpace : []
+            let from = list.firstIndex { $0.id == shown }, target = list.firstIndex { $0.id == id }
+            switchSpace(to: id)
+            if let from, let target, let next = OneWindow.head(of: self), next !== self, next.spaceID == id {
+                SpaceSwipe.arrive(next, step: target > from ? 1 : -1)
+            }
+            return
         }
         // Its colour from the click, while its rows are still on their way.
         withAnimation(Motion.quick) { spaceHeading = id }
         SpaceSwipe.shared.bring(self, id, step: to > here ? 1 : -1)
+    }
+
+    private typealias SharedPinSources = [UUID: (space: UUID, tab: Tab)]
+
+    private func exchangePins(into destination: inout Parked, using sources: SharedPinSources) {
+        for index in destination.tabs.indices {
+            let placeholder = destination.tabs[index]
+            guard let pin = placeholder.pinID, let live = sources[pin],
+                  var source = parked[live.space],
+                  let slot = source.tabs.firstIndex(where: { $0 === live.tab }) else { continue }
+            source.replaceTab(at: slot, with: placeholder)
+            destination.replaceTab(at: index, with: live.tab)
+            parked[live.space] = source
+            putDown(placeholder)
+        }
+    }
+
+    /// One page a pin while the same tab is used across spaces. A space that
+    /// had the pin's page open before that was turned on gives it up for the
+    /// one coming in: left awake it changed rows with that one at every
+    /// switch, never on screen again and, playing sound, never asleep either.
+    /// Its history stays, for the day the setting is turned off.
+    private func putDown(_ displaced: Tab) {
+        guard displaced.built != nil, !displaced.asleep else { return }
+        if floating == displaced.id { land(covering: false) }
+        if pictured == displaced.id { unpicture() }
+        displaced.sleep(picture: nil)
+    }
+
+    /// Turning reuse on while a player is already running in a parked
+    /// space makes it available in the current row on the next click.
+    func sharedPinReuseChanged() {
+        guard regularWindow, !retired else { return }
+        let reuse = prefs.reusesSharedPins
+        for (id, row) in parked where row.inferredSelection {
+            parked[id]?.setEmptySessionSelection(reusingPins: reuse)
+        }
+        claimSharedPins()
+    }
+
+    /// Who holds the shared pages, asked afresh: the space on screen, taking
+    /// any page already open in a parked row. When the same tab is turned on
+    /// or off, and when the shared pins themselves come or go (Spaces, or
+    /// Pins in every space, switched): whoever held them before may hold
+    /// none now, and left recorded, a swipe to that space woke its own tab
+    /// for the pin only for the one coming in to put it down.
+    func claimSharedPins() {
+        // A window of your tabs: the private window has no pins to hold.
+        guard regularWindow, !retired else { return }
+        sharedPinOwner = nil
+        guard prefs.reusesSharedPins else { return }
+        let sources = reusablePins(for: tabs, in: spaceID)
+        if sharesPinPages(in: spaceID) { sharedPinOwner = spaceID }
+        guard !sources.isEmpty else { return }
+        var row = Parked(tabs: tabs, active: activeID, splits: splits)
+        exchangePins(into: &row, using: sources)
+        showRow(row.tabs, active: row.active, splits: row.splits)
+    }
+
+    func sharesPinPages(in space: UUID) -> Bool {
+        Spaces.profile(of: space) == profileID && !Spaces.ownsStore(space)
+    }
+
+    private func pinStoresMatch(_ source: Tab, _ destination: Tab) -> Bool {
+        if source.store === destination.store { return true }
+        // A pin can cross between an extension and a website. Its live
+        // tab then uses a different configuration from the other row's pin.
+        let profileStore = Profiles.store(profileID)
+        func usesExpectedStore(_ tab: Tab) -> Bool {
+            if tab.store === profileStore { return true }
+            guard let url = tab.pending ?? tab.pageAddress,
+                  let configuration = Browser.extensionConfiguration(for: url) else { return false }
+            return configuration.websiteDataStore === tab.store
+        }
+        return usesExpectedStore(source) && usesExpectedStore(destination)
+    }
+
+    /// Resolve the recorded owner directly, including its sleeping pins. During
+    /// deletion the space can have been removed from the list before its row.
+    /// Never a sleeping pin for a row that has the pin's page open: something
+    /// loaded it there while the row was parked (an extension, a script), and
+    /// the page that is running is the one to keep. That row holds it from
+    /// then on, and it goes on with you from there.
+    private func ownedPins(in owner: UUID, matching incoming: [UUID: Tab]) -> SharedPinSources {
+        guard sharesPinPages(in: owner) || Spaces.known[owner] == nil else { return [:] }
+        if owner != spaceID, parked[owner] == nil, spaces.contains(where: { $0.id == owner }) {
+            parked[owner] = loadRow(owner)
+        }
+        var found: SharedPinSources = [:]
+        for tab in (owner == spaceID ? tabs : parked[owner]?.tabs ?? []) where tab.everywhere {
+            guard let pin = tab.pinID, let target = incoming[pin], pinStoresMatch(tab, target),
+                  tab.built != nil || target.built == nil else { continue }
+            found[pin] = (owner, tab)
+        }
+        return found
+    }
+
+    private func sharedPinsByID(_ row: [Tab]) -> [UUID: Tab] {
+        var pins: [UUID: Tab] = [:]
+        for tab in row where tab.everywhere {
+            if let id = tab.pinID { pins[id] = tab }
+        }
+        return pins
+    }
+
+    /// Live pages from this window that can take the place of an incoming
+    /// shared pin. A detour through a space with separate cookies can leave
+    /// the live page in a parked row. Compare the actual WebKit stores.
+    private func reusablePins(for destination: [Tab], in id: UUID) -> SharedPinSources {
+        guard prefs.reusesSharedPins, sharedPinOwner != id,
+              sharesPinPages(in: id) else { return [:] }
+        let incoming = sharedPinsByID(destination)
+        guard !incoming.isEmpty else { return [:] }
+        var found = sharedPinOwner.map { ownedPins(in: $0, matching: incoming) } ?? [:]
+        if id != spaceID, spaceID != sharedPinOwner, sharesPinPages(in: spaceID) {
+            for tab in tabs where tab.everywhere && tab.built != nil {
+                if let pin = tab.pinID, let target = incoming[pin], pinStoresMatch(tab, target) {
+                    found[pin] = (spaceID, tab)
+                }
+            }
+        }
+        guard found.count < incoming.count else { return found }
+        // Turning reuse on can find several independent documents for a pin.
+        // Fill only sleeping, unclaimed slots, taking the most recent page.
+        let unclaimed = incoming.filter { found[$0.key] == nil && $0.value.built == nil }
+        for (space, row) in parked where space != id && space != sharedPinOwner && sharesPinPages(in: space) {
+            for tab in row.tabs where tab.everywhere && tab.built != nil {
+                guard let pin = tab.pinID, let target = unclaimed[pin], pinStoresMatch(tab, target) else { continue }
+                if let previous = found[pin], previous.tab.touched >= tab.touched { continue }
+                found[pin] = (space, tab)
+            }
+        }
+        return found
+    }
+
+    /// A parked row as it is drawn while it passes during a swipe between
+    /// spaces (SideBar.mapPage, TabBar.page): with the same tab used across
+    /// spaces, each pin every space shows as the page that will come in with
+    /// the space, in front if the row's own tab for it was. Drawn as parked,
+    /// the pin was the tab standing in for it until the space was taken:
+    /// asleep, so its icon dimmed and its count gone, both back as it landed.
+    /// Only for the drawing: the rows keep their tabs until enter exchanges
+    /// them, and nothing is woken.
+    func arrivingRow(_ id: UUID) -> Parked {
+        guard var row = parked[id] else { return Parked(tabs: [], active: nil) }
+        // Only from rows in memory: asked for the pages of one that isn't,
+        // reusablePins reads it from its file, and nothing is read for a
+        // drawing. That row has no page open to draw.
+        if let owner = sharedPinOwner, owner != spaceID, parked[owner] == nil { return row }
+        let live = reusablePins(for: row.tabs, in: id)
+        for index in row.tabs.indices {
+            guard let pin = row.tabs[index].pinID, let coming = live[pin]?.tab,
+                  coming !== row.tabs[index] else { continue }
+            row.replaceTab(at: index, with: coming)
+        }
+        return row
     }
 
     /// The page in front of space `id`, put on the stage now (pageAhead),
@@ -664,7 +895,9 @@ extension Browser {
             if let window, let active { PaneStage.stages.object(forKey: window)?.show(now: active, fading: true) }
             return
         }
-        guard let row = parked[id] else { return }
+        // Its row as its rows are drawn on the way in: the same page for a
+        // pin every space shows. No row, nothing in front.
+        let row = arrivingRow(id)
         let front = row.active.flatMap { active in row.tabs.first { $0.id == active } } ?? row.tabs.first { $0.pin == nil }
         guard let front, !(prefs.splitView && row.splits.contains { $0.contains(front.id) }) else { return }
         if !front.wake() { front.revive() }
@@ -801,7 +1034,9 @@ extension Browser {
     /// the profile can go, its home included, as in Arc: the next one in
     /// the order becomes the home, signed in where it was. A space signed
     /// in with the others has no store of its own, so nothing is erased.
-    func deleteSpace(_ id: UUID) {
+    /// `bySync`: deleted on another device (Sync, ICloudSync), not by you
+    /// here; its tabs are kept longer (Backups.Going).
+    func deleteSpace(_ id: UUID, bySync: Bool = false) {
         guard canDeleteSpace(id) else { return }
         // Asked before the list changes: whether its store is its own or
         // the profile's, which stays.
@@ -823,7 +1058,7 @@ extension Browser {
         if id == Space.firstID {
             Session.write(now: true, space: id, Session.Shape(tabs: [], active: 0))
         } else {
-            Session.erase(space: id)
+            Session.erase(space: id, bySync ? .bySync : .byYou)
         }
         // Gone from the other windows too: their rows there, and the space
         // itself if one was showing it (the list's change moves it).
@@ -1010,13 +1245,19 @@ struct SpaceButtons: View {
         prefs.showsSpaceButtons ? spaces.count : 0
     }
 
+    /// The buttons a window draws: none in the private window.
+    @MainActor static func count(for browser: Browser) -> Int {
+        browser.privateWindow ? 0 : count(browser.prefs, browser.spaces)
+    }
+
     var body: some View {
-        if SpaceButtons.count(browser.prefs, browser.spaces) > 0 {
+        if SpaceButtons.count(for: browser) > 0 {
             let layout = vertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
+            let numbers = browser.spaceShortcutNumbers
             layout {
                 ForEach(Array(browser.spaces.enumerated()), id: \.element.id) { index, space in
                     SpaceButton(browser: browser, space: space, index: index, current: space.id == (browser.spaceHeading ?? browser.spaceID),
-                                squeezes: squeezes)
+                                squeezes: squeezes, number: numbers[space.id])
                 }
             }
         }
@@ -1030,29 +1271,37 @@ private struct SpaceButton: View {
     let index: Int
     let current: Bool
     var squeezes = false
+    /// Its ⌃ number, while the spaces' key is held (idea 1451).
+    var number: Int? = nil
     @State private var hovering = false
 
     var body: some View {
         Button {
             if current { SpaceMenu.show(for: browser) } else { browser.goToSpace(space.id) }
         } label: {
-            Image(systemName: space.symbol)
-                .font(.system(size: 11, weight: .medium))
-                // Its colour only while it's the one on screen: the others
-                // all grey alike, coloured or not, so a coloured space's
-                // button didn't read as the one you're in.
-                // Hovered and at rest as the doors beside it are (Door, idea 1034).
-                .foregroundStyle(current ? (space.tint ?? Palette.ink) : hovering ? Palette.ink.opacity(0.7) : greys.muted)
-                .opacity(current || hovering ? 1 : 0.75)
-                .frame(minWidth: squeezes ? 20 : 26, idealWidth: 26, maxWidth: 26, minHeight: 26, maxHeight: 26)
-                .background(
-                    // The one on screen on a wash, of its colour if it has one.
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(current
-                              ? (space.tint.map { $0.opacity(0.18) } ?? greys.wash)
-                              : (hovering ? greys.hover : .clear))
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            ZStack {
+                if let number {
+                    TabShortcutNumber(number: number, space: true)
+                } else {
+                    Image(systemName: space.symbol)
+                        .font(.system(size: 11, weight: .medium))
+                }
+            }
+            // Its colour only while it's the one on screen: the others
+            // all grey alike, coloured or not, so a coloured space's
+            // button didn't read as the one you're in.
+            // Hovered and at rest as the doors beside it are (Door, idea 1034).
+            .foregroundStyle(current ? (space.tint ?? Palette.ink) : hovering ? Palette.ink.opacity(0.7) : greys.muted)
+            .opacity(current || hovering ? 1 : 0.75)
+            .frame(minWidth: squeezes ? 20 : 26, idealWidth: 26, maxWidth: 26, minHeight: 26, maxHeight: 26)
+            .background(
+                // The one on screen on a wash, of its colour if it has one.
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(current
+                          ? (space.tint.map { $0.opacity(0.18) } ?? greys.wash)
+                          : (hovering ? greys.hover : .clear))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
@@ -1091,6 +1340,38 @@ enum SpaceMenu {
         return item
     }
 
+    /// The icons a space can wear, its own ticked: the menu's Icon, and a
+    /// space's panel's icon double-clicked (SpacesSpread.swift).
+    static func icons(for space: Space, in browser: Browser) -> NSMenu {
+        let icons = NSMenu()
+        for (symbol, name) in zip(Spaces.icons, Spaces.iconNames) {
+            let choice = item(name, checked: space.symbol == symbol) { browser.setSpaceIcon(space.id, to: symbol) }
+            // A size up from the menu's own, to tell the symbols apart
+            // before picking one (#1849).
+            choice.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)?
+                .withSymbolConfiguration(.init(pointSize: 16, weight: .regular))
+            // The symbol is the choice.
+            choice.showImageAlways()
+            icons.addItem(choice)
+        }
+        return icons
+    }
+
+    /// Those icons on their own, under the pointer, for space `space`.
+    static func showIcons(for space: Space, in browser: Browser) {
+        actions = []
+        icons(for: space, in: browser).popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    /// The icons' menu for space `space`, its item `name` picked as a click
+    /// would pick it: for the bench, which shows no menu.
+    static func pickIcon(_ name: String, for space: Space, in browser: Browser) {
+        actions = []
+        let menu = icons(for: space, in: browser)
+        guard let at = menu.items.firstIndex(where: { $0.title == name }) else { return }
+        menu.performActionForItem(at: at)
+    }
+
     /// A space's icon for the menu, in its colour if it has one.
     private static func image(_ symbol: String, tint: Color?) -> NSImage? {
         let plain = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -1122,6 +1403,7 @@ enum SpaceMenu {
                     browser.goToSpace(space.id)
                 }
                 entry.image = image(space.symbol, tint: space.tint)
+                entry.showImageAlways()
                 menu.addItem(entry)
                 index += 1
             }
@@ -1144,14 +1426,8 @@ enum SpaceMenu {
         menu.addItem(item("Rename “\(here.name)”…") {
             Ask.name("Rename Space", placeholder: here.name, initial: here.name, confirm: "Rename") { browser.renameSpace(here.id, to: $0) }
         })
-        let icons = NSMenu()
-        for (symbol, name) in zip(Spaces.icons, Spaces.iconNames) {
-            let choice = item(name, checked: here.symbol == symbol) { browser.setSpaceIcon(here.id, to: symbol) }
-            choice.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
-            icons.addItem(choice)
-        }
         let icon = NSMenuItem(title: "Icon", action: nil, keyEquivalent: "")
-        icon.submenu = icons
+        icon.submenu = icons(for: here, in: browser)
         menu.addItem(icon)
         // Everything the space can wear, in one popover (see SpaceLookPicker).
         menu.addItem(item("Colour…") {
@@ -1287,9 +1563,9 @@ enum Ask {
     }
 
     /// `returnCancels`: Return is Cancel's, for a yes that can't be undone.
-    static func sure(_ title: String, detail: String, confirm: String, returnCancels: Bool = false, then: @escaping () -> Void) {
+    static func sure(_ title: String, detail: String, confirm: String, returnCancels: Bool = false, then: @escaping () -> Void, cancelled: (() -> Void)? = nil) {
         if Store.testing, let yes = testing {
-            if yes { then() }
+            if yes { then() } else { cancelled?() }
             return
         }
         let alert = NSAlert()
@@ -1299,7 +1575,7 @@ enum Ask {
         yes.hasDestructiveAction = true
         let no = alert.addButton(withTitle: "Cancel")
         guard returnCancels else {
-            show(alert) { ok in if ok { then() } }
+            show(alert) { ok in if ok { then() } else { cancelled?() } }
             return
         }
         yes.keyEquivalent = ""
@@ -1313,7 +1589,7 @@ enum Ask {
         }
         show(alert) { ok in
             if let escape { NSEvent.removeMonitor(escape) }
-            if ok { then() }
+            if ok { then() } else { cancelled?() }
         }
     }
 
@@ -1342,6 +1618,21 @@ enum Ask {
 extension Browser {
     /// Close a parked row, bringing any video it owns back first.
     private func closeParkedSpace(_ id: UUID) {
+        // While a space with its own sign-ins is on screen, the shared player can
+        // still be running in the row being deleted. Give it to a surviving row.
+        // Only a parked row's: the one on screen hands its pages over as
+        // another space is entered, and nothing here could move them.
+        if prefs.reusesSharedPins, sharedPinOwner == id, id != spaceID,
+           let next = spaces.first(where: { $0.id != id && $0.id != spaceID && sharesPinPages(in: $0.id) }) {
+            var destination = parked[next.id] ?? loadRow(next.id)
+            let live = ownedPins(in: id, matching: sharedPinsByID(destination.tabs))
+            exchangePins(into: &destination, using: live)
+            parked[next.id] = destination
+            sharedPinOwner = next.id
+        } else if sharedPinOwner == id, id != spaceID {
+            // No space left to take them: nobody holds them now.
+            sharedPinOwner = nil
+        }
         guard let row = parked[id] else { return }
         if let floating, row.tabs.contains(where: { $0.id == floating }) { land(covering: false) }
         if let pictured, row.tabs.contains(where: { $0.id == pictured }) { unpicture() }

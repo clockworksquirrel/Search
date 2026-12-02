@@ -69,6 +69,12 @@ final class Passkeys: NSObject {
         }
     }
 
+    /// The same question, put from Settings › Passwords › Passkeys. The
+    /// field never puts it (see wait), so without this a Mac that has never
+    /// been asked offers no passkeys under any field until some site's own
+    /// passkey button happens to be pressed.
+    static func ask(_ then: @escaping () -> Void) { ensure(then) }
+
     // MARK: - a ceremony
 
     /// How many a page has asked for, and the last as it was checked — for
@@ -98,6 +104,9 @@ final class Passkeys: NSObject {
         let window: NSWindow?
         /// The page's view, for a request that waits under its field.
         weak var web: WKWebView?
+        /// The frame that asked, for telling which of the page's frames it
+        /// is (see delegates).
+        var frame: WKFrameInfo? = nil
     }
 
     func cancel(token: String?) {
@@ -231,6 +240,7 @@ final class Passkeys: NSObject {
                 reply["prf"] = Passkeys.prfReply(enabled: nil, first: SymmetricKey(data: SHA256.hash(data: Data("rehearsal".utf8))),
                                                  second: nil, for: Passkeys.pageKey(waiting.body))
             }
+            reply["largeBlob"] = Passkeys.rehearsalLargeBlob(waiting.body, kind: "get")
             return waiting.answer(reply)
         }
         let request = ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier: waiting.rp)
@@ -238,6 +248,9 @@ final class Passkeys: NSObject {
         request.allowedCredentials = [ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: id)]
         request.userVerificationPreference = Passkeys.verification(waiting.body["userVerification"])
         if #available(macOS 15.0, *) { request.prf = Passkeys.prfAssertion(waiting.body["prf"], allowed: [id]) }
+        // Picked under the field: the passkey may not be the one the site
+        // named, so what it kept can be read but nothing is written to it.
+        request.largeBlob = Passkeys.largeBlobAssertion(waiting.body["largeBlob"], writing: false)
         Passkeys.ensure { [weak self] in
             guard let self else { return }
             self.begin([request], token: waiting.token, in: web.window, answer: waiting.answer)
@@ -245,7 +258,11 @@ final class Passkeys: NSObject {
         }
     }
 
-    func perform(_ body: [String: Any], from caller: Caller, answer: @escaping ([String: Any]) -> Void) {
+    /// `delegated`: a frame from another site the page let ask for a
+    /// passkey with its iframe's allow="publickey-credentials-get", as the
+    /// standard has it, checked by the page's own frame (see delegates).
+    func perform(_ body: [String: Any], from caller: Caller, delegated: Bool = false,
+                 answer: @escaping ([String: Any]) -> Void) {
         // Switched off in Settings: what reaches here came through an
         // extension's page script, which the patch runs ahead of whatever the
         // setting — the site hears no, as it would from a browser without them.
@@ -290,8 +307,26 @@ final class Passkeys: NSObject {
         let pageHost = page?.host()?.lowercased()
         let suffix = Passkeys.publicSuffix.map { test in { (name: String) in test(name as CFString) } }
         let sameSite = pageHost.map { Registrable.sameSite($0, host, isSuffix: suffix) } ?? false
-        guard caller.mainFrame || (sameSite && page?.scheme?.lowercased() == scheme) else {
-            return refuse(answer, "NotAllowedError", "Passkeys can't be asked for from another site's frame.")
+        guard caller.mainFrame || delegated || (sameSite && page?.scheme?.lowercased() == scheme) else {
+            // Signing in, though, the page may hand over to a frame of
+            // another site, as Safari and Chrome let it: Meta's business
+            // pages sign in through a frame of accounts.meta.com (#1862).
+            // Only to sign in with a passkey, never to make one, only on a
+            // secure page, and only when the page's own frame says the
+            // frame was allowed. The site still hears it was a frame, and
+            // whose page it was in (topOrigin, below).
+            guard kind == "get", page?.scheme?.lowercased() == "https", let web = caller.web, let frame = caller.frame else {
+                return refuse(answer, "NotAllowedError", "Passkeys can't be asked for from another site's frame.")
+            }
+            let frameOrigin = "\(scheme)://\(host.contains(":") ? "[\(host)]" : host)" + (caller.origin.port == 0 ? "" : ":\(caller.origin.port)")
+            Passkeys.delegates(in: web, from: frame, origin: frameOrigin, page: page) { [weak self] allowed in
+                guard let self else { return }
+                guard allowed else {
+                    return self.refuse(answer, "NotAllowedError", "Passkeys can't be asked for from another site's frame.")
+                }
+                self.perform(body, from: caller, delegated: true, answer: answer)
+            }
+            return
         }
         // The page's own request comes from the page the tab has open. The
         // frame and its origin are what the page's process says they are;
@@ -370,6 +405,7 @@ final class Passkeys: NSObject {
                                                  first: SymmetricKey(data: SHA256.hash(data: Data("rehearsal".utf8))),
                                                  second: nil, for: Passkeys.pageKey(body))
             }
+            if !keysOnly { reply["largeBlob"] = Passkeys.rehearsalLargeBlob(body, kind: kind) }
             return answer(reply)
         }
 
@@ -442,6 +478,7 @@ final class Passkeys: NSObject {
         platform.allowedCredentials = allowed.map { ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: $0.id) }
         platform.userVerificationPreference = verification
         if #available(macOS 15.0, *) { platform.prf = Passkeys.prfAssertion(body["prf"], allowed: Set(allowed.map(\.id))) }
+        platform.largeBlob = Passkeys.largeBlobAssertion(body["largeBlob"])
         var requests: [ASAuthorizationRequest] = [platform]
         if #available(macOS 14.4, *) {
             let key = ASAuthorizationSecurityKeyPublicKeyCredentialProvider(relyingPartyIdentifier: rp)
@@ -462,7 +499,7 @@ final class Passkeys: NSObject {
         else { return nil }
         let display = (user["displayName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? name
         let verification = Passkeys.verification(body["userVerification"])
-        let attestation = Passkeys.attestation(body["attestation"])
+        let attestation = Passkeys.attestation(body["attestation"], platform: false)
         let excluded = Passkeys.descriptors(body["excludeCredentials"])
         let attachment = body["authenticatorAttachment"] as? String
         // No list means ES256 or RS256, as the standard has it.
@@ -475,12 +512,17 @@ final class Passkeys: NSObject {
                 .createCredentialRegistrationRequest(clientData: clientData, name: name, userID: userID)
             platform.displayName = display
             platform.userVerificationPreference = verification
-            platform.attestationPreference = attestation
+            platform.attestationPreference = Passkeys.attestation(body["attestation"], platform: true)
             if #available(macOS 14.4, *) {
                 platform.excludedCredentials = excluded.map { ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: $0.id) }
             }
             if #available(macOS 15.0, *), let prf = body["prf"] as? [String: Any] {
                 platform.prf = Passkeys.prfValues(prf["eval"]).map { .inputValues($0) } ?? .checkForSupport
+            }
+            switch (body["largeBlob"] as? [String: Any])?["support"] as? String {
+            case "required": platform.largeBlob = .supportRequired
+            case "preferred": platform.largeBlob = .supportPreferred
+            default: break
             }
             requests.append(platform)
         }
@@ -503,6 +545,27 @@ final class Passkeys: NSObject {
             requests.append(key)
         }
         return requests
+    }
+
+    // MARK: - data kept with a passkey
+
+    /// The page's `largeBlob` for a sign-in: read what the passkey keeps for
+    /// the site, or write it. Apple's own sign-in reads it on every passkey
+    /// sign-in, from under the field too, and sends what it reads on.
+    static func largeBlobAssertion(_ value: Any?, writing: Bool = true) -> ASAuthorizationPublicKeyCredentialLargeBlobAssertionInput? {
+        guard let blob = value as? [String: Any] else { return nil }
+        if blob["read"] as? Bool == true { return .read }
+        guard writing else { return nil }
+        return data(blob["write"]).map { .write($0) }
+    }
+
+    /// For a test run: what a passkey would answer to the page's
+    /// `largeBlob`, with nothing kept.
+    static func rehearsalLargeBlob(_ body: [String: Any], kind: String) -> [String: Any]? {
+        guard let blob = body["largeBlob"] as? [String: Any] else { return nil }
+        if kind == "create" { return ["supported": true] }
+        if blob["read"] as? Bool == true { return ["blob": text(Data("rehearsal blob".utf8))] }
+        return blob["write"] != nil ? ["written": true] : nil
     }
 
     // MARK: - keys derived from a passkey
@@ -578,6 +641,66 @@ final class Passkeys: NSObject {
         answer = nil
         prfKey = nil
     }
+
+    /// Whether the page in `web`, still at `page`, lets the frame that
+    /// asked sign in with a passkey: allow="publickey-credentials-get" on
+    /// that very iframe, for the frame's own origin or all. Asked in
+    /// Search's own world, where the site's scripts can't reach. The frame
+    /// says which of its parent's frames it is, and only a frame of the
+    /// page itself counts: one inside another frame is refused, as is one
+    /// beside an allowed frame of the same site without the attribute, or
+    /// one that went on to another site since (its src no longer its
+    /// origin), as in Chrome.
+    static func delegates(in web: WKWebView, from frame: WKFrameInfo, origin: String, page: URL?,
+                          _ done: @escaping @MainActor (Bool) -> Void) {
+        web.callAsyncJavaScript(frameIndexScript, arguments: [:], in: frame, in: Web.world) { [weak web] result in
+            MainActor.assumeIsolated {
+                guard let web, Passkeys.committed(web) == page, case .success(let value) = result,
+                      let index = (value as? NSNumber)?.intValue, index >= 0
+                else { return done(false) }
+                web.callAsyncJavaScript(delegationScript, arguments: ["origin": origin, "index": index], in: nil, in: Web.world) { [weak web] result in
+                    MainActor.assumeIsolated {
+                        // Still the same page: one gone on meanwhile answers nothing.
+                        guard let web, Passkeys.committed(web) == page, case .success(let value) = result else { return done(false) }
+                        done(value as? Bool == true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// In the frame that asked: its place among the page's own frames, or
+    /// -1 for the page itself or a frame inside another frame.
+    static let frameIndexScript = """
+        if (window === window.top || window.parent !== window.top) return -1;
+        const frames = window.top.frames;
+        for (let i = 0; i < frames.length; i++) if (frames[i] === window) return i;
+        return -1;
+        """
+
+    /// In the page: whether its frame at `index` is an iframe from `origin`
+    /// with publickey-credentials-get allowed for it.
+    static let delegationScript = """
+        const target = window.frames[index];
+        if (!target) return false;
+        const frame = Array.from(document.querySelectorAll("iframe[allow]")).find(f => f.contentWindow === target);
+        if (!frame) return false;
+        let from;
+        try { from = new URL(frame.getAttribute("src") || "", document.baseURI).origin; } catch (e) { return false; }
+        if (from !== origin) return false;
+        // The feature alone is the frame's own origin ('src'); a list must
+        // name it, or everyone. Words that aren't origins are left out.
+        return (frame.getAttribute("allow") || "").split(";").some(part => {
+          const words = part.trim().split(/\\s+/);
+          if (words[0] !== "publickey-credentials-get") return false;
+          const list = words.slice(1);
+          return list.length === 0 || list.some(word => {
+            const lower = word.toLowerCase();
+            if (lower === "*" || lower === "'src'") return true;
+            try { return new URL(word).origin === origin; } catch (e) { return false; }
+          });
+        });
+        """
 
     private func refuse(_ answer: ([String: Any]) -> Void, _ name: String, _ message: String) {
         Passkeys.log.notice("refused: \(message, privacy: .public)")
@@ -714,7 +837,13 @@ final class Passkeys: NSObject {
         }
     }
 
-    private static func attestation(_ value: Any?) -> ASAuthorizationPublicKeyCredentialAttestationKind {
+    /// The attestation a site asks for. A passkey from the Mac (`platform`)
+    /// has none to give: asked for any, macOS refused the whole request
+    /// ("Passkeys do not support attestation", AuthorizationError 1004)
+    /// and no window came up (#1904). Asked for none instead, as Safari
+    /// does; a security key is still asked for what the site wants.
+    static func attestation(_ value: Any?, platform: Bool) -> ASAuthorizationPublicKeyCredentialAttestationKind {
+        if platform { return .none }
         switch value as? String {
         case "direct": return .direct
         case "indirect": return .indirect
@@ -796,6 +925,13 @@ extension Passkeys: ASAuthorizationControllerDelegate, ASAuthorizationController
             if #available(macOS 15.0, *), let prf = (credential as? ASAuthorizationPlatformPublicKeyCredentialAssertion)?.prf {
                 reply["prf"] = Passkeys.prfReply(enabled: nil, first: prf.first, second: prf.second, for: prfKey)
             }
+            if let blob = (credential as? ASAuthorizationPlatformPublicKeyCredentialAssertion)?.largeBlob {
+                switch blob.result {
+                case .read(let data): reply["largeBlob"] = ["blob": data.map { Passkeys.text($0) as Any } ?? NSNull()]
+                case .write(let success): reply["largeBlob"] = ["written": success]
+                @unknown default: break
+                }
+            }
             finish(reply)
         } else if let made = credential as? ASAuthorizationPublicKeyCredentialRegistration {
             let platform = credential as? ASAuthorizationPlatformPublicKeyCredentialRegistration
@@ -808,6 +944,7 @@ extension Passkeys: ASAuthorizationControllerDelegate, ASAuthorizationController
             if #available(macOS 15.0, *), let prf = platform?.prf {
                 reply["prf"] = Passkeys.prfReply(enabled: prf.isSupported, first: prf.first, second: prf.second, for: prfKey)
             }
+            if let blob = platform?.largeBlob { reply["largeBlob"] = ["supported": blob.isSupported] }
             finish(reply)
         } else {
             finish(Passkeys.failure("NotAllowedError", "The authenticator answered with something else."))
@@ -928,7 +1065,8 @@ final class PasskeyRelay: NSObject, WKScriptMessageHandlerWithReply {
                 mainFrame: message.frameInfo.isMainFrame,
                 page: Passkeys.committed(message.webView),
                 window: message.webView?.window,
-                web: message.webView
+                web: message.webView,
+                frame: message.frameInfo
             )
             Passkeys.shared.perform(body, from: caller) { replyHandler($0, nil) }
         }
@@ -1026,6 +1164,25 @@ final class PasskeyRelay: NSObject, WKScriptMessageHandlerWithReply {
         return out;
       }
 
+      // The largeBlob extension, checked as the standard has it: support
+      // when a passkey is made, read or write when signing in.
+      function largeBlobInput(extensions, made, allowed, underField) {
+        var blob = extensions && extensions.largeBlob;
+        if (!blob) return null;
+        if (made) {
+          if (blob.read !== undefined || blob.write !== undefined) throw new DOMException('largeBlob takes only support when a credential is made.', 'NotSupportedError');
+          return { support: blob.support === 'required' ? 'required' : 'preferred' };
+        }
+        if (blob.support !== undefined || (blob.read !== undefined && blob.write !== undefined)) throw new DOMException('largeBlob takes read or write when signing in.', 'NotSupportedError');
+        if (blob.read) return { read: true };
+        if (blob.write === undefined) return null;
+        // What to write goes to one passkey, named by the site: never from
+        // under the field, where the person may pick another one.
+        if (underField) throw new DOMException('largeBlob is not written from a sign-in under the field.', 'NotSupportedError');
+        if (!allowed || allowed.length !== 1) throw new DOMException('largeBlob writes to exactly one credential.', 'NotSupportedError');
+        return { write: encode(blob.write) };
+      }
+
       function descriptors(list) {
         return Array.prototype.map.call(list || [], function (c) {
           return { id: encode(c.id), transports: Array.prototype.slice.call(c.transports || []) };
@@ -1072,9 +1229,18 @@ final class PasskeyRelay: NSObject, WKScriptMessageHandlerWithReply {
         if (made && extensions && extensions.credProps && reply.attachment === 'platform') results.credProps = { rk: true };
         // PRF outputs are bytes: made afresh for each caller, base64url in JSON.
         var prf = extensions && extensions.prf && reply.prf ? reply.prf : null;
+        // largeBlob: whether the passkey keeps one, what it kept (bytes, as
+        // PRF's are), or whether it was written.
+        var blob = extensions && extensions.largeBlob ? (reply.largeBlob || {}) : null;
+        function blobOutput(binary) {
+          if (made) return { supported: !!blob.supported };
+          if (blob.written !== undefined) return { written: !!blob.written };
+          return blob.blob ? { blob: binary ? decode(blob.blob) : blob.blob } : {};
+        }
         var attachment = reply.attachment || null;
         var jsonResults = JSON.parse(JSON.stringify(results));
         if (prf) jsonResults.prf = prfOutput(prf, made, false);
+        if (blob) jsonResults.largeBlob = blobOutput(false);
         var json = { id: reply.id, rawId: reply.id, type: 'public-key', authenticatorAttachment: attachment, clientExtensionResults: jsonResults };
         json.response = made
           ? { clientDataJSON: reply.clientDataJSON, attestationObject: reply.attestationObject, authenticatorData: reply.authenticatorData,
@@ -1088,6 +1254,7 @@ final class PasskeyRelay: NSObject, WKScriptMessageHandlerWithReply {
           getClientExtensionResults: function () {
             var copy = JSON.parse(JSON.stringify(results));
             if (prf) copy.prf = prfOutput(prf, made, true);
+            if (blob) copy.largeBlob = blobOutput(true);
             return copy;
           },
           toJSON: function () { return JSON.parse(JSON.stringify(json)); }
@@ -1177,7 +1344,8 @@ final class PasskeyRelay: NSObject, WKScriptMessageHandlerWithReply {
             kind: 'get', conditional: underField, challenge: encode(pk.challenge), rpId: pk.rpId || null,
             allowCredentials: descriptors(pk.allowCredentials),
             userVerification: pk.userVerification || 'preferred',
-            prf: prfInput(pk.extensions, pk.allowCredentials)
+            prf: prfInput(pk.extensions, pk.allowCredentials),
+            largeBlob: largeBlobInput(pk.extensions, false, pk.allowCredentials, underField)
           };
         } catch (e) { return Promise.reject(e); }
         return send(request, signal, pk.extensions);
@@ -1200,7 +1368,8 @@ final class PasskeyRelay: NSObject, WKScriptMessageHandlerWithReply {
             residentKey: selection.residentKey || (selection.requireResidentKey ? 'required' : 'discouraged'),
             userVerification: selection.userVerification || 'preferred',
             attestation: pk.attestation || 'none',
-            prf: prfInput(pk.extensions, null)
+            prf: prfInput(pk.extensions, null),
+            largeBlob: largeBlobInput(pk.extensions, true, null)
           };
         } catch (e) { return Promise.reject(e); }
         return send(request, options.signal, pk.extensions);
@@ -1224,6 +1393,7 @@ final class PasskeyRelay: NSObject, WKScriptMessageHandlerWithReply {
             c = Object.assign({}, c);
             Object.keys(c).forEach(function (k) { if (k.indexOf('extension:') === 0 && k !== 'extension:credProps') c[k] = false; });
             c['extension:prf'] = \(Passkeys.prfAvailable);
+            c['extension:largeBlob'] = true;
             return Object.assign(c, {
               conditionalCreate: false, conditionalGet: true, conditionalMediation: true, relatedOrigins: false,
               signalAllAcceptedCredentials: false, signalCurrentUserDetails: false, signalUnknownCredential: false,

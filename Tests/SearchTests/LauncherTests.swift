@@ -48,8 +48,11 @@ final class LauncherTests: XCTestCase {
         XCTAssertEqual(LauncherKey.suggested.code, UInt16(kVK_Space))
         XCTAssertTrue(LauncherKey.suggested.combo.isUsable)
         XCTAssertFalse(KeyCombo.isReserved(LauncherKey.suggested.combo))
-        // Spotlight's own, without ⇧, never is.
-        XCTAssertTrue(KeyCombo.isReserved(KeyCombo("space")))
+        XCTAssertTrue(LauncherKey.allows(LauncherKey.suggested.combo))
+        // Spotlight's own, without ⇧, never is the launcher's (a command
+        // inside Search may have it, #1956), nor an extension's.
+        XCTAssertFalse(LauncherKey.allows(KeyCombo("space")))
+        XCTAssertTrue(KeyCombo.isBrowserOnly(KeyCombo("space")))
     }
 
     func testCarbonGetsTheModifiersHeld() {
@@ -88,6 +91,46 @@ final class LauncherTests: XCTestCase {
         // Another app in front of Search's windows.
         XCTAssertFalse(Launcher.standsAside(active: false, windowShowing: true))
         XCTAssertFalse(Launcher.standsAside(active: false, windowShowing: false))
+    }
+
+    /// With Return opening a small window, which ⌘L can't, the key is the
+    /// launcher's with a window of Search's in front too (idea 1446).
+    func testKeyStaysTheLaunchersInSearchForASmallWindow() {
+        XCTAssertFalse(Launcher.standsAside(active: true, windowShowing: true, little: true))
+        XCTAssertFalse(Launcher.standsAside(active: true, windowShowing: false, little: true))
+        XCTAssertFalse(Launcher.standsAside(active: false, windowShowing: true, little: true))
+        XCTAssertTrue(Launcher.standsAside(active: true, windowShowing: true, little: false))
+    }
+
+    /// Also with Search in front (#1970): off unless turned on, and on, the
+    /// key is the launcher's with a window of Search's in front as well.
+    func testAlsoWithSearchInFrontIsOffUnlessTurnedOn() {
+        XCTAssertFalse(Preferences().launcherInSearch)
+        let prefs = Shared.prefs
+        let saved = (prefs.launcher, prefs.launcherKey, prefs.launcherLittle, prefs.launcherInSearch)
+        defer { (prefs.launcher, prefs.launcherKey, prefs.launcherLittle, prefs.launcherInSearch) = saved }
+        prefs.launcherLittle = false
+        prefs.launcherInSearch = true
+        XCTAssertTrue(Preferences().launcherInSearch, "kept")
+        XCTAssertFalse(Launcher.standsAside(active: true, windowShowing: true,
+                                            little: prefs.launcherLittle || prefs.launcherInSearch))
+        XCTAssertTrue(SettingsIndex.find("also with search in front").contains { $0.id == "launcher.inSearch" && $0.within == "launcher.on" })
+    }
+
+    /// Escape gives the app the field came up over its place in front back;
+    /// opening something, or a click into another app, doesn't; and with
+    /// Search itself in front (a small window), nothing is handed (idea 1449).
+    func testPutAwayHandsTheFrontBackToTheAppItWasOver() {
+        let own: pid_t = 100
+        let other: pid_t = 200
+        XCTAssertTrue(Launcher.handsBack(.put, previous: other, own: own))
+        XCTAssertFalse(Launcher.handsBack(.opened, previous: other, own: own))
+        XCTAssertFalse(Launcher.handsBack(.elsewhere, previous: other, own: own))
+        XCTAssertFalse(Launcher.handsBack(.searchCame, previous: other, own: own))
+        // Raised with Search in front, as Open in a small window allows.
+        XCTAssertFalse(Launcher.handsBack(.put, previous: own, own: own))
+        XCTAssertFalse(Launcher.handsBack(.put, previous: nil, own: own))
+        XCTAssertFalse(Launcher.handsBack(.opened, previous: own, own: own))
     }
 
     func testReturnTakesTopSuggestionInGlobalField() throws {

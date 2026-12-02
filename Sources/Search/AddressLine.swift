@@ -6,12 +6,14 @@ import SwiftUI
 // #1240), with the site card's button at its end. Off unless asked for:
 // Search shows the address when you go to change it, with ⌘L. On, it sits
 // at the top of the column, as tall as a tab and in line with them, or
-// before the tabs across the top, Small or Medium.
+// before the tabs across the top, Small or Medium. With the tabs down a
+// side it can go above the page instead, in a row of its own with back,
+// forward and reload before it and the extensions after (Toolbar.swift).
 //
 // A click there is ⌘L's editing, in place: the same field, the address in
 // it to type over, and the same suggestions hanging under the line rather
-// than in the middle of the page (Browser.inlineEdit). ⌘L itself still
-// raises its field over the page. A click anywhere else puts it away, as
+// than in the middle of the page (Browser.inlineEdit). ⌘L types here too
+// while the line is on screen (idea 1435). A click anywhere else puts it away, as
 // Escape does. Search's own pages show their own address, and a tab with
 // nothing in it what to type.
 
@@ -35,10 +37,28 @@ enum AddressWidth: String, CaseIterable, Identifiable {
     }
 }
 
+/// Where the address sits with the tabs down a side (Preferences.addressPlace).
+enum AddressPlace: String, CaseIterable, Identifiable {
+    case side, page
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .side: return "Sidebar"
+        case .page: return "Above the page"
+        }
+    }
+}
+
 struct AddressLine: View {
     @ObservedObject var browser: Browser
     /// A tab's height in the column; the row's across the top.
     var height: CGFloat = 28
+    var trailing: AnyView? = nil
+    /// The site card under the button's end of the line rather than its
+    /// start: across the top, where the line is a row's width (#1967).
+    var cardAtEnd = false
 
     /// The room after it, before the tabs across the top.
     static let after: CGFloat = 8
@@ -46,7 +66,7 @@ struct AddressLine: View {
     var body: some View {
         // The tab says when its address changes; the browser only which tab.
         if let tab = browser.active {
-            Shown(browser: browser, tab: tab, height: height).id(tab.id)
+            Shown(browser: browser, tab: tab, height: height, trailing: trailing, cardAtEnd: cardAtEnd).id(tab.id)
         }
     }
 
@@ -54,6 +74,8 @@ struct AddressLine: View {
         @ObservedObject var browser: Browser
         @ObservedObject var tab: Tab
         let height: CGFloat
+        let trailing: AnyView?
+        let cardAtEnd: Bool
         @Environment(\.greys) private var greys
         @State private var frame: CGRect = .zero
         @State private var clicks: Any?
@@ -73,11 +95,12 @@ struct AddressLine: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 0)
+                    if let trailing { trailing }
                     // The site card (#1240), for a page on the web.
                     if tab.isWeb {
                         button("slider.horizontal.3", help: "Site Settings") {
                             guard let under = line.view, let from = options.view else { return }
-                            SiteCardPanel.toggle(for: tab, in: browser, under: under, button: from)
+                            SiteCardPanel.toggle(for: tab, in: browser, under: under, button: from, trailing: cardAtEnd)
                         }
                         .background(ViewAnchor(box: options))
                     }

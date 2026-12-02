@@ -43,6 +43,11 @@ use("split-tests")
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         port = self.server.server_port
+        if self.path.startswith("/go?to="):
+            # A link shortener, as X's t.co: 302 to wherever ?to= says.
+            from urllib.parse import unquote
+            self.send_response(302); self.send_header("Location", unquote(self.path[len("/go?to="):])); self.send_header("Content-Length", "0"); self.end_headers()
+            return
         if self.path == "/asker":
             body = f"<!doctype html><title>asker</title><iframe src='http://localhost:{port}/frame'></iframe>".encode()
         elif self.path == "/long":
@@ -150,12 +155,14 @@ def setup(**prefs):
     time.sleep(1); wipe()
     for k in ["bench", "welcomed"]: subprocess.run(["defaults", "write", SUITE, k, "-bool", "true"])
     for k, v in prefs.items(): subprocess.run(["defaults", "write", SUITE, k, "-bool", "true" if v else "false"])
-def launch(link=None):
+def launch(link=None, measure=False):
     """Started hidden; with `link`, handed it to launch with, where the
-    Apple Event would be (SEARCH_LINK, see Links.swift)."""
+    Apple Event would be (SEARCH_LINK, see Links.swift). With `measure`,
+    hidden pages are slowed as in the shipped browser (SEARCH_MEASURE)."""
     if os.path.exists(SOCK): os.remove(SOCK)
     before = running()
     handed = ["--env", f"SEARCH_LINK={link}"] if link else []
+    if measure: handed += ["--env", "SEARCH_MEASURE=1"]
     subprocess.run(["open", "-n", "-g", "-j", "--env", f"SEARCH_PROBE={W}", *handed, APP])
     for _ in range(150):
         if os.path.exists(SOCK): break

@@ -32,12 +32,20 @@ final class DragStripDoubleClickTests: XCTestCase {
         }
     }
 
+    override class func setUp() {
+        // Before anything reads Store: run alone, the first test here read
+        // the person's own Search folder and the world's check then failed.
+        TestWorld.enter()
+        super.setUp()
+    }
+
     override func setUp() async throws {
         try await super.setUp()
         let app = NSApplication.shared
         activationPolicy = app.activationPolicy()
-        app.setActivationPolicy(.accessory)
-        app.finishLaunching()
+        // Never .accessory and finishLaunching: the clicks then brought the
+        // test run forward over the person's own app (see CloseClickTests).
+        app.setActivationPolicy(.prohibited)
         // Under headless/locked-screen `swift test`, NSApp.isActive stays false
         // and AppKit skips title bar gesture recognizers. Temporarily report
         // active and restore in tearDown.
@@ -111,6 +119,53 @@ final class DragStripDoubleClickTests: XCTestCase {
 
         XCTAssertEqual(window.zoomCalls, 1, "lower part of the 52 pt strip zooms once")
         XCTAssertTrue(window.isZoomed)
+    }
+
+    /// Idea 1447: off (as built in), empty tab row opens a new tab; on, it
+    /// does what the title bar does, as System Settings says.
+    func testDecision() {
+        typealias D = DragStrip.DoubleClick
+        for system in [nil, "Maximize", "Minimize", "None"] {
+            XCTAssertEqual(D.decide(onTabRow: true, likeTitleBar: false, system: system), .newTab, "\(system ?? "unset")")
+        }
+        XCTAssertEqual(D.decide(onTabRow: true, likeTitleBar: true, system: nil), .zoom)
+        XCTAssertEqual(D.decide(onTabRow: true, likeTitleBar: true, system: "Maximize"), .zoom)
+        XCTAssertEqual(D.decide(onTabRow: true, likeTitleBar: true, system: "Minimize"), .minimize)
+        XCTAssertEqual(D.decide(onTabRow: true, likeTitleBar: true, system: "None"), .nothing)
+        // Off the tab row it is the title bar either way.
+        for like in [false, true] {
+            XCTAssertEqual(D.decide(onTabRow: false, likeTitleBar: like, system: nil), .zoom)
+            XCTAssertEqual(D.decide(onTabRow: false, likeTitleBar: like, system: "Minimize"), .minimize)
+            XCTAssertEqual(D.decide(onTabRow: false, likeTitleBar: like, system: "None"), .nothing)
+        }
+    }
+
+    func testSwitchOffUnlessTurnedOn() {
+        TestWorld.enter()
+        let key = "tabs.doubleClickTitleBar"
+        let saved = Store.settings.object(forKey: key)
+        defer { Store.settings.set(saved, forKey: key) }
+        Store.settings.removeObject(forKey: key)
+        XCTAssertFalse(Preferences().tabRowDoubleClickLikeTitleBar)
+        XCTAssertTrue(SettingsIndex.find("title bar").contains { $0.id == key })
+        XCTAssertTrue(SettingsIndex.find("double click zoom").contains { $0.id == key })
+    }
+
+    func testEmptyTabRowActsAsTitleBarWhenTurnedOn() async throws {
+        let prefs = Shared.prefs
+        let was = prefs.tabRowDoubleClickLikeTitleBar
+        prefs.tabRowDoubleClickLikeTitleBar = true
+        defer { prefs.tabRowDoubleClickLikeTitleBar = was }
+        var opened = 0
+        let (window, strip) = makeWindow(reserved: 250, trailing: 80) { opened += 1 }
+        strip.performDoubleClick(at: NSPoint(x: 400, y: 26))
+
+        XCTAssertEqual(opened, 0, "turned on, empty tab row no longer opens a new tab")
+        // Only Minimize and Do Nothing leave the window as it is: unset,
+        // Maximize and Fill all zoom (DoubleClick.decide), as the title
+        // bar does.
+        let system = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick")
+        XCTAssertEqual(window.zoomCalls, system == "Minimize" || system == "None" ? 0 : 1, "it does what the title bar does")
     }
 
     // MARK: - harness

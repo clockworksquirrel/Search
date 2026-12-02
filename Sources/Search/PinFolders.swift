@@ -227,6 +227,23 @@ enum PinTree {
         }
     }
 
+    /// The pages a folded folder's peek lists (FolderPeek.swift): the pins
+    /// in that folder itself, not in the folders inside it, the one looked
+    /// at last first. A pin with no look to go by (`looked` nil) comes after
+    /// every one that has, in the order given, the folder's. None for a
+    /// folder that is open, live, or gone.
+    static func peek(_ id: UUID, pins: [(id: UUID, folder: UUID?, looked: Date?)], folders: [PinFolder]) -> [UUID] {
+        guard let folder = sanitized(folders).first(where: { $0.id == id }), folder.collapsed, !folder.isLive else { return [] }
+        return pins.enumerated().filter { $0.element.folder == id }.sorted { a, b in
+            switch (a.element.looked, b.element.looked) {
+            case let (x?, y?) where x != y: return x > y
+            case (.some, nil): return true
+            case (nil, .some): return false
+            default: return a.offset < b.offset
+            }
+        }.map(\.element.id)
+    }
+
     // MARK: - a pin let go among the rows
 
     /// Where a pinned row carried among the folders goes: into `folder`
@@ -404,7 +421,23 @@ enum PinFolders {
     static func load() {
         guard !loaded else { return }
         loaded = true
-        if let data = try? Data(contentsOf: file) { bySpace = decode(data) }
+        bySpace = read(file)
+    }
+
+    /// The folders a file holds, by space. One that isn't even an object at
+    /// the top (idea 1458), or one gone while copies of it are kept (idea
+    /// 1608, as pins.json does), is set aside and the newest copy that
+    /// reads brought back: never every folder taken for none, the pins left
+    /// flat, and an empty list written over it at the next change. A file
+    /// that never was has no copy, and is no folders.
+    static func read(_ file: URL) -> [UUID: [PinFolder]] {
+        let object = { (data: Data) in (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil }
+        guard let data = try? Data(contentsOf: file) else {
+            guard !Backups.copies(of: file.lastPathComponent).isEmpty else { return [:] }
+            return Store.recover(file, reads: object).map(decode) ?? [:]
+        }
+        if !object(data) { return Store.recover(file, reads: object).map(decode) ?? [:] }
+        return decode(data)
     }
 
     /// A space's folders as they now are, kept and passed to the other

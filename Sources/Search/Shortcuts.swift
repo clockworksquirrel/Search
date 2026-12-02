@@ -116,6 +116,9 @@ struct KeyCombo: Codable, Hashable {
     /// Escape with anything. Not ours to give, and so never taken from the
     /// Mac. Tab with ⌃ or ⌥ is a key like another: ⌃Tab is the recent-tabs
     /// switcher's until it is given to something else, as in Arc.
+    /// ⌘Space is yours to give to one of Search's commands once Spotlight
+    /// lets go of it (#1956): while Spotlight has it, macOS takes it first
+    /// and Search never sees it. Never an extension's (isBrowserOnly).
     static func isReserved(_ combo: KeyCombo) -> Bool {
         let system: Set<KeyCombo> = [
             KeyCombo("q"), KeyCombo("q", option: true), KeyCombo("q", control: true),
@@ -123,7 +126,7 @@ struct KeyCombo: Codable, Hashable {
             KeyCombo("h"), KeyCombo("h", option: true), KeyCombo("m"), KeyCombo("m", option: true),
             KeyCombo("c"), KeyCombo("v"), KeyCombo("x"), KeyCombo("a"), KeyCombo("z"), KeyCombo("z", shift: true),
             KeyCombo("`"), KeyCombo("`", shift: true), KeyCombo("f", control: true),
-            KeyCombo("space"), KeyCombo("space", command: false, control: true),
+            KeyCombo("space", command: false, control: true),
             KeyCombo("space", option: true), KeyCombo("space", command: false, option: true, control: true),
         ]
         if system.contains(combo) || combo.key == "escape" { return true }
@@ -148,6 +151,15 @@ struct KeyCombo: Codable, Hashable {
         flags.contains(tabNumberModifier)
     }
 
+    /// What is held with the top row to go to a space: ⌃, or ⌘ with spaces on ⌘.
+    static var spaceNumberModifier: NSEvent.ModifierFlags { spacesOnCommand ? .command : .control }
+
+    /// Whether the spaces' numbers should show (idea 1451): their modifier
+    /// held, alone or with others, as the tabs' is.
+    static func holdsSpaceNumbers(_ flags: NSEvent.ModifierFlags) -> Bool {
+        flags.contains(spaceNumberModifier)
+    }
+
     /// The tab numbers as menus write them: "⌘1–⌘9", or "⌃1–⌃9".
     static var tabNumbers: String { spacesOnCommand ? "⌃1–⌃9" : "⌘1–⌘9" }
 
@@ -163,11 +175,13 @@ struct KeyCombo: Codable, Hashable {
     }
 
     /// Keys an extension never has, wherever Search's own commands are:
-    /// closing, and opening a tab or a window, as Chrome keeps them. Yours
-    /// to move among Search's commands, not to give to an extension.
+    /// closing, and opening a tab or a window, as Chrome keeps them, and
+    /// Spotlight's ⌘Space. Yours to move among Search's commands, not to
+    /// give to an extension.
     static func isBrowserOnly(_ combo: KeyCombo) -> Bool {
         [KeyCombo("w"), KeyCombo("w", shift: true), KeyCombo("w", option: true),
-         KeyCombo("t"), KeyCombo("t", shift: true), KeyCombo("n"), KeyCombo("n", shift: true)].contains(combo)
+         KeyCombo("t"), KeyCombo("t", shift: true), KeyCombo("n"), KeyCombo("n", shift: true),
+         KeyCombo("space")].contains(combo)
     }
 }
 
@@ -220,6 +234,7 @@ struct Command: Identifiable {
         Command("file.closeWindow", "Close Window", .file, KeyCombo("w", shift: true)) { $0.closeWindow() },
         Command("file.import", "Bring Things Over…", .file, nil) { $0.bringingIn = "" },
         Command("file.exportSpaces", "Export Spaces…", .file, nil) { $0.exportSpaces() },
+        Command("file.exportBookmarks", "Export Bookmarks…", .file, nil) { $0.exportBookmarks() },
         Command("file.share", "Share…", .file, nil) { $0.share() },
         Command("file.savePage", "Save Page As…", .file, nil) { $0.savePage() },
         Command("file.exportPDF", "Export as PDF…", .file, nil) { $0.exportPDF() },
@@ -247,6 +262,10 @@ struct Command: Identifiable {
         Command("view.reloadOrigin", "Reload Page From Origin", .view, KeyCombo("r", option: true)) { $0.reload(fromOrigin: true) },
         Command("view.reader", "Reading Mode", .view, KeyCombo("r", shift: true)) { $0.toggleReader() },
         Command("view.float", "Float Video", .view, KeyCombo("p", shift: true)) { $0.toggleFloat() },
+        // Native always-on-top window level (#1974). No default key so nothing
+        // collides with existing shortcuts (⇧⌘T is Reopen Closed Tab); bindable
+        // in Settings › Shortcuts.
+        Command("view.alwaysOnTop", "Keep Window on Top", .view, nil) { $0.toggleAlwaysOnTop() },
         Command("view.sitePanel", "Show Side Panel", .view, nil) { $0.toggleSitePanel() },
         Command("view.dusk", "Darken This Site", .view, KeyCombo("d", shift: true)) { $0.toggleDusk() },
         Command("view.duskPause", "Pause Darkening", .view, KeyCombo("d", shift: true, option: true)) { $0.pauseDusk() },
@@ -280,6 +299,11 @@ struct Command: Identifiable {
             $0.switchTabs(backwards: false)
         },
         Command("tabs.previous", "Previous Tab", .tabs, KeyCombo("[", shift: true)) { $0.step(-1) },
+        // A jump list of the tabs you were on, one press a step: no key of
+        // their own, so nothing changes for anyone who doesn't set one
+        // (⌃- and ⌃= are free).
+        Command("tabs.visitedBack", "Previous Visited Tab", .tabs, nil) { $0.jumpTab(back: true) },
+        Command("tabs.visitedForward", "Next Visited Tab", .tabs, nil) { $0.jumpTab(back: false) },
         Command("tabs.search", "Search Tabs…", .tabs, KeyCombo("k")) { browser in
             browser.searchTabsKey()
         },
@@ -330,6 +354,8 @@ struct Command: Identifiable {
         Command("tabs.closeOthers", "Close Other Tabs", .tabs, nil) { browser in
             if let tab = browser.active { browser.closeOthers(but: tab) }
         },
+        // No key until you give one, as Pin Tab (#1790).
+        Command("tabs.sleep", "Put Tab to Sleep", .tabs, nil) { $0.sleepFront() },
         Command("tabs.mute", "Stop Sound in Tab", .tabs, KeyCombo("m", shift: true)) { $0.pauseMedia() },
 
         Command("bookmarks.add", "Add This Page", .bookmarks, KeyCombo("b", shift: true)) { $0.bookmarkCurrent() },

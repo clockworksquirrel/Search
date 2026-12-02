@@ -63,7 +63,8 @@ extension Browser {
         guard canUndoMove, let last = Browser.lastMove else { return }
         Browser.lastMove = nil
         objectWillChange.send()
-        PinFolders.set(spaceID, last.folders, from: self)
+        // A private window's move saw no folders: none to put back.
+        if !privateWindow { PinFolders.set(spaceID, last.folders, from: self) }
         tabGroups = last.groups
         for tab in tabs {
             if let group = last.groupOf[tab.id] { tab.groupID = group }
@@ -106,6 +107,42 @@ extension Browser {
             arrangePinFolders()
             writeSession(now: true)
         }
+    }
+
+    /// Whether `tab` can be filed in a pin folder — already a pinned row of
+    /// this space, or an unpinned web tab that can be pinned as a row on the
+    /// way in (#1395, #1402, idea 930).
+    func canEnterFolder(_ tab: Tab) -> Bool {
+        takesFolder(tab) || (tab.pin == nil && tab.isWeb && !tab.shy && split(for: tab) == nil)
+    }
+
+    /// Files picked tabs into a pin folder together, pinning any unpinned web
+    /// tabs as rows first so they land in the folder in their column order
+    /// (#1395, idea 930).
+    func putInFolder(_ several: [Tab], into folder: UUID?) {
+        let eligible = several.filter { canEnterFolder($0) }
+        guard !eligible.isEmpty else { return }
+        for tab in eligible where tab.pin == nil { pin(tab, listed: true) }
+        movePins(eligible, into: folder)
+    }
+
+    /// Makes a new pin folder holding several picked tabs at once, pinning any
+    /// unpinned web tabs as rows first (#1402, idea 930).
+    @discardableResult
+    func newPinFolder(named name: String = "New Folder", holding several: [Tab], rename: Bool = true) -> UUID? {
+        let eligible = several.filter { canEnterFolder($0) }
+        guard let first = eligible.first else { return nil }
+        let allPinned = eligible.allSatisfy { $0.pin != nil }
+        for tab in eligible where tab.pin == nil { pin(tab, listed: true) }
+        var made: UUID?
+        let work = {
+            if let id = self.newPinFolder(named: name, holding: first, rename: rename) {
+                made = id
+                self.movePins(eligible, into: id)
+            }
+        }
+        if allPinned { undoableMove(work) } else { work() }
+        return made
     }
 
     /// Tabs into a group (nil: out of their groups) together, as the tab

@@ -99,19 +99,32 @@ struct Omnibox: View {
                         .transition(.opacity)
                 }
 
+                let showsList = !browser.offers.isEmpty || browser.siteOffer != nil || browser.switcherNote != nil
+                let showsTiles = over && HomeTiles.showing(browser)
+
                 field
                     .frame(width: width)
                 // The list hangs below the field rather than stacking with it,
                 // so a list that grows never lifts the field out from under
-                // what is being typed.
+                // what is being typed. In ⌘T's floating field, site chips sit
+                // underneath the list (or directly under the field when the
+                // list is empty) so typing never shifts the list up (#1951).
                 .overlay(alignment: .top) {
                     // Present or gone, not always-on-and-hidden: the list keeps
                     // the appear and disappear it had, and the overlay is what
                     // keeps that from moving the field.
-                    if !browser.offers.isEmpty || browser.siteOffer != nil || browser.switcherNote != nil {
-                        list
-                            .frame(width: width)
-                            .offset(y: Self.fieldHeight + 8)
+                    if showsList || showsTiles {
+                        VStack(spacing: 12) {
+                            if showsList {
+                                list
+                                    .frame(width: width)
+                            }
+                            if showsTiles {
+                                HomeTiles(browser: browser, floating: true, floatingWidth: width)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .offset(y: Self.fieldHeight + (showsList ? 8 : 12))
                     }
                 }
                 // Lifted a little above centre: dead centre reads as low,
@@ -125,7 +138,8 @@ struct Omnibox: View {
                 // an animation of its own. Its rows follow what was typed or
                 // pasted at once — sliding into place on a spring between
                 // keystrokes, they trailed behind the field.
-                .animation(Motion.quick, value: browser.offers.isEmpty && browser.siteOffer == nil && browser.switcherNote == nil)
+                .animation(Motion.quick, value: showsList)
+                .animation(Motion.quick, value: showsTiles)
                 .animation(Motion.settle, value: refused)
             }
         }
@@ -262,15 +276,15 @@ struct Omnibox: View {
                     }
                 }
                 .frame(width: 14, height: 14)
-                // The row reads as 1.0.4's did, without the www; the key
-                // itself keeps it, for completing and going there.
-                Text(offer.kind == .suggested || offer.kind == .searched ? offer.key : Address.withoutWWW(offer.key))
+                let words = Row.words(for: offer)
+                Text(words.lead)
                     .font(.system(size: 13))
                     .foregroundStyle(Palette.ink)
                     .lineLimit(1)
+                    .layoutPriority(1)
 
-                if !offer.title.isEmpty {
-                    Text(offer.title)
+                if let after = words.after {
+                    Text(after)
                         .font(.system(size: 12))
                         .foregroundStyle(Palette.muted)
                         .lineLimit(1)
@@ -313,6 +327,26 @@ struct Omnibox: View {
             Image(systemName: name)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(Palette.muted)
+        }
+
+        /// What the row says, in order: a page's title, then its address in
+        /// grey, as an open tab's row already read (idea 1450). Led by the
+        /// address, five Google Docs read as five docs.google.com/document/d/…
+        /// with their names cut off after them. Without a title, or with one
+        /// that is only its address, the address alone. The address loses
+        /// the www, as in 1.0.4; the key keeps it, for completing and going
+        /// there. Words, commands and other devices' tabs read as before.
+        static func words(for offer: Suggestion) -> (lead: String, after: String?) {
+            let address = offer.kind == .suggested || offer.kind == .searched ? offer.key : Address.withoutWWW(offer.key)
+            let title = offer.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch offer.kind {
+            case .visited, .bookmark, .known:
+                let bare = address.hasSuffix("/") ? String(address.dropLast()) : address
+                guard !title.isEmpty, title.lowercased() != bare.lowercased() else { return (address, nil) }
+                return (title, address)
+            default:
+                return (address, title.isEmpty ? nil : offer.title)
+            }
         }
 
         /// The site's first letter, as History's lines wear it: an open
@@ -533,6 +567,12 @@ struct AddressField: NSViewRepresentable {
         self.size = size
     }
 
+    /// A field standing on a page's pane is not the one on show while a peek
+    /// covers it: the window's field is (see Browser.fieldOverPeek). The
+    /// pane's may still be made in the update that moves the field, so it is
+    /// kept from taking the keys by where it stands, not by when it was made.
+    private var takesKeys: Bool { !(tab != nil && browser.fieldOverPeek) }
+
     func makeCoordinator() -> Coordinator { Coordinator(browser: browser) }
 
     /// The field each window made last: the one on show. SwiftUI can make a
@@ -544,7 +584,7 @@ struct AddressField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Field {
         let field = Field()
-        Self.shown.setObject(field, forKey: browser)
+        if takesKeys { Self.shown.setObject(field, forKey: browser) }
         field.delegate = context.coordinator
         field.wanted = { [weak coordinator = context.coordinator, weak field] in
             guard let coordinator, let field else { return false }
@@ -655,7 +695,7 @@ struct AddressField: NSViewRepresentable {
         guard browser.fieldShowing, let field = shown.object(forKey: browser), let window = field.window, window === pageWindow,
               let leftAt = field.leftAt, field.currentEditor() == nil else { return false }
         DispatchQueue.main.async { [weak field] in
-            guard let field, browser.editing, field.window === window, field.currentEditor() == nil else { return }
+            guard let field, browser.fieldShowing, field.window === window, field.currentEditor() == nil else { return }
             let attributes = (window.fieldEditor(false, for: field) as? NSTextView)?.selectedTextAttributes
             window.makeFirstResponder(field)
             guard let editor = field.currentEditor() as? NSTextView else { return }
@@ -686,12 +726,25 @@ struct AddressField: NSViewRepresentable {
         var wanted: (() -> Bool)?
         /// The field is being moved, in its own window, with the keys.
         private var movingWithKeys = false
+        /// Editing ended without a deliberate move by the user (no click,
+        /// Tab/Backtab, Return, Escape, or Home-tile handoff), as happens when
+        /// SwiftUI reparents or tears down an animating view on macOS 27 (#1841).
+        private var lostWithoutAsking = false
+        /// The coordinator explicitly handed focus off (e.g. Tab to Home tiles).
+        var handedOff = false
 
         override func textDidEndEditing(_ note: Notification) {
             if let editor = note.object as? NSTextView {
                 leftAt = editor.selectedRange()
                 leftLook = editor.selectedTextAttributes
             }
+            let movement = (note.userInfo?[NSText.movementUserInfoKey] as? Int).flatMap(NSTextMovement.init(rawValue:))
+            let event = NSApp.currentEvent
+            let clicked = event?.type == .leftMouseDown || event?.type == .rightMouseDown || event?.type == .otherMouseDown
+            let tabbed = event?.type == .keyDown && event?.keyCode == 48
+            let stepped = movement == .tab || movement == .backtab || movement == .return || movement == .cancel
+            lostWithoutAsking = !handedOff && !clicked && !tabbed && !stepped
+            handedOff = false
             super.textDidEndEditing(note)
             DispatchQueue.main.async { [weak self] in self?.takeKeysBack() }
         }
@@ -700,12 +753,12 @@ struct AddressField: NSViewRepresentable {
         // open animation runs, and when it ends it moves the field out of it,
         // within the same window (DisplayList.ViewUpdater, addSubview). On
         // macOS 27 that move ends the field's editing and leaves the keys
-        // with the window, about 0.35 s after ⌘T or ⌘L, with the open
-        // animation: what was typed from then on went nowhere until a click
-        // in the field (idea 1099). Moved with the keys, or let go of them
-        // with nobody taking them, the field takes them back, the caret
-        // where it was. A click, Tab or a page that takes the keys leaves
-        // them with what took them, and a field put away is not wanted.
+        // with the window or an enclosing host view, about 0.35–0.5 s after
+        // ⌘T or ⌘L: what was typed from then on went nowhere until a click
+        // in the field (idea 1099, #1841). Moved with the keys, or let go of
+        // them with nobody asking for them, the field takes them back, the
+        // caret where it was. A click, Tab, another text field, or a sheet
+        // leaves them with what took them, and a field put away is not wanted.
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             movingWithKeys = newWindow != nil && newWindow === window && currentEditor() != nil
             // A test run can have the move drop the keys, as macOS 27 does,
@@ -718,11 +771,25 @@ struct AddressField: NSViewRepresentable {
             Store.testing && Store.settings.bool(forKey: "test.fieldDropsKeysOnMove")
         }
 
-        /// The keys back, if the field lost them to nobody: the window holds
-        /// them itself, and the field is still the one wanted.
+        /// The keys back, if the field lost them unasked: to the window itself,
+        /// or to a non-text host/container view when SwiftUI tears down an
+        /// earlier view on macOS 27 (#1841).
         func takeKeysBack() {
-            guard let window, currentEditor() == nil, window.firstResponder === window,
-                  !isHiddenOrHasHiddenAncestor, let leftAt, wanted?() == true else { return }
+            let unasked = lostWithoutAsking
+            lostWithoutAsking = false
+            guard let window, currentEditor() == nil, !isHiddenOrHasHiddenAncestor,
+                  let leftAt, wanted?() == true else { return }
+            let responder = window.firstResponder
+            let stolenUnasked = unasked
+                && responder !== self
+                && !(responder is NSText)
+                && !(responder is NSTextField)
+                // A page given the keys on purpose (Split View's pane keys,
+                // a key handed on) keeps them: one taking them by itself on
+                // a plain new tab is refused in PageView.becomeFirstResponder.
+                && !(responder is PageView)
+                && window.attachedSheet == nil
+            guard responder === window || stolenUnasked else { return }
             window.makeFirstResponder(self)
             guard let editor = currentEditor() as? NSTextView else { return }
             if let leftLook { editor.selectedTextAttributes = leftLook }
@@ -763,11 +830,14 @@ struct AddressField: NSViewRepresentable {
             self.browser = browser
         }
 
+        /// See AddressField.takesKeys.
+        @MainActor private var takesKeys: Bool { !(tab != nil && browser.fieldOverPeek) }
+
         /// Whether `field` should have the keys: the one on show, over the
         /// page in front, with no tab being renamed.
         @MainActor func wantsKeys(_ field: Field) -> Bool {
-            (tab == nil || tab == browser.activeID) && browser.fieldShowing && browser.editingTab == nil
-                && AddressField.shown.object(forKey: browser) === field
+            takesKeys && (tab == nil || tab == browser.activeID) && browser.fieldShowing && browser.editingTab == nil
+                && !browser.finding && AddressField.shown.object(forKey: browser) === field
         }
 
         /// The keys to the field, now if it is in a window, or the moment it is.
@@ -776,7 +846,7 @@ struct AddressField: NSViewRepresentable {
             // request reaches the field over the page just left too, in the
             // moment before it goes: answered there, the keys went with it
             // and were left to the window, which beeps at every key.
-            guard tab == nil || tab == browser.activeID else { return }
+            guard takesKeys, tab == nil || tab == browser.activeID else { return }
             // One on its way out has no keys to take.
             guard AddressField.shown.object(forKey: browser) === field else { return }
             guard let window = field.window else {
@@ -870,21 +940,55 @@ struct AddressField: NSViewRepresentable {
                 browser.submit()
                 return true
             case #selector(NSResponder.moveDown(_:)):
-                browser.walk(1)
+                if HomeTiles.showing(browser), HomeTiles.count(browser) > 0,
+                   browser.offers.isEmpty || browser.picked == browser.offers.count - 1 {
+                    browser.picked = nil
+                    (control as? Field)?.handedOff = true
+                    NotificationCenter.default.post(name: HomeTiles.focusFirst, object: browser)
+                } else {
+                    browser.walk(1)
+                }
                 return true
             case #selector(NSResponder.moveUp(_:)):
-                browser.walk(-1)
+                if HomeTiles.showing(browser), HomeTiles.count(browser) > 0,
+                   browser.picked == nil {
+                    (control as? Field)?.handedOff = true
+                    NotificationCenter.default.post(name: HomeTiles.focusLast, object: browser)
+                } else {
+                    browser.walk(-1)
+                }
                 return true
-            case #selector(NSResponder.insertTab(_:)) where textView.string.isEmpty && HomeTiles.showing(browser)
-                && HomeTiles.count(browser) > 0:
-                // Tab from a new tab's empty field: to its first site tile
-                // (HomeTiles.swift), the way down to them by keys.
+            case #selector(NSResponder.moveRight(_:)) where textView.string.isEmpty && browser.typed.isEmpty
+                && browser.picked == nil && HomeTiles.showing(browser) && HomeTiles.count(browser) > 0:
+                (control as? Field)?.handedOff = true
                 NotificationCenter.default.post(name: HomeTiles.focusFirst, object: browser)
                 return true
-            case #selector(NSResponder.deleteWordBackward(_:)):
-                // ⌥⌫ over an offered ending lets go of it and takes the last
-                // word typed, as it does with no ending there. Left to the
-                // text view it would only take the selected ending.
+            case #selector(NSResponder.moveLeft(_:)) where textView.string.isEmpty && browser.typed.isEmpty
+                && browser.picked == nil && HomeTiles.showing(browser) && HomeTiles.count(browser) > 0:
+                (control as? Field)?.handedOff = true
+                NotificationCenter.default.post(name: HomeTiles.focusLast, object: browser)
+                return true
+            case #selector(NSResponder.insertTab(_:)) where browser.typed.isEmpty && HomeTiles.showing(browser)
+                && HomeTiles.count(browser) > 0:
+                // Tab from a new tab's empty field (or off the bottom of recent
+                // places): to its first site tile (HomeTiles.swift).
+                browser.picked = nil
+                (control as? Field)?.handedOff = true
+                NotificationCenter.default.post(name: HomeTiles.focusFirst, object: browser)
+                return true
+            case #selector(NSResponder.insertBacktab(_:)) where browser.typed.isEmpty && HomeTiles.showing(browser)
+                && HomeTiles.count(browser) > 0:
+                browser.picked = nil
+                (control as? Field)?.handedOff = true
+                NotificationCenter.default.post(name: HomeTiles.focusLast, object: browser)
+                return true
+            case #selector(NSResponder.deleteWordBackward(_:)),
+                 #selector(NSResponder.deleteToBeginningOfLine(_:)):
+                // ⌥⌫ or ⌘⌫ over an offered ending lets go of it and takes the
+                // last word typed, or the line, as it does with no ending there.
+                // Left to the text view they only took the selected ending,
+                // which the field then offered again: ⌘⌫ did nothing until a
+                // letter was taken with ⌫ (idea 1334).
                 deleting = true
                 let selected = textView.selectedRange()
                 guard browser.ending != nil, selected.length > 0,
@@ -892,7 +996,11 @@ struct AddressField: NSViewRepresentable {
                 else { return false }
                 textView.delete(nil)
                 deleting = true
-                textView.deleteWordBackward(nil)
+                if command == #selector(NSResponder.deleteWordBackward(_:)) {
+                    textView.deleteWordBackward(nil)
+                } else {
+                    textView.deleteToBeginningOfLine(nil)
+                }
                 return true
             case #selector(NSResponder.deleteBackward(_:)) where textView.string.isEmpty && browser.siteChip != nil:
                 // ⌫ on an empty field takes the site out of it.

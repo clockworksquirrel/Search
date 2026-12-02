@@ -41,8 +41,12 @@ enum Session {
         /// (Browser.openInLittleWindow). Closing that window takes out this
         /// entry and no other: two tabs can have the same address.
         var lifted: UUID? = nil
+        /// A pin never looked at: `touched` is only when its tab was made, no
+        /// look for a folded folder's peek to go by (see FolderPeek). Nil,
+        /// and so not written, for every other tab and in older sessions.
+        var unseen: Bool? = nil
 
-        enum CodingKeys: String, CodingKey { case url, title, pin, name, home, groupID, pinID, touched, letGo, listed, muted, twinID, lifted }
+        enum CodingKeys: String, CodingKey { case url, title, pin, name, home, groupID, pinID, touched, letGo, listed, muted, twinID, lifted, unseen }
     }
 
     struct Shape: Codable {
@@ -113,9 +117,11 @@ enum Session {
         return Shape(tabs: tabs, active: -1, groups: keptGroups.isEmpty ? nil : keptGroups, splits: splits)
     }
 
-    static func erase(space: UUID) {
+    /// A space deleted: its file set aside in Backups (see Backups.Going),
+    /// so tabs a sync took away, or a slip, can still be found.
+    static func erase(space: UUID, _ going: Backups.Going) {
         guard space != Space.firstID else { return }
-        try? FileManager.default.removeItem(at: file(space))
+        Backups.setAside(file(space), going)
     }
 
     static func read(space: UUID = Space.firstID) -> Shape {
@@ -125,8 +131,10 @@ enum Session {
             // A file that's there but won't decode is not the same as no
             // file: something wrote it, and overwriting it on the next save
             // without a trace is how yesterday's tabs actually disappear.
-            Store.quarantine(file)
-            return Shape(tabs: [], active: 0)
+            // Set aside, and the newest copy kept that reads (Backups)
+            // brought back in its place.
+            let kept = Store.recover(file) { (try? JSONDecoder().decode(Shape.self, from: $0)) != nil }
+            return kept.flatMap { try? JSONDecoder().decode(Shape.self, from: $0) } ?? Shape(tabs: [], active: 0)
         }
         return shape
     }
@@ -148,7 +156,7 @@ enum Session {
 // key it isn't asked for. In extensions, so the memberwise initialisers stay.
 
 extension Session.Entry {
-    private enum Keys: String, CodingKey { case url, title, pin, name, home, groupID, pinID, touched, letGo, listed, muted, twinID, lifted }
+    private enum Keys: String, CodingKey { case url, title, pin, name, home, groupID, pinID, touched, letGo, listed, muted, twinID, lifted, unseen }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -165,6 +173,7 @@ extension Session.Entry {
         muted = (try? c.decodeIfPresent(Bool.self, forKey: .muted)) ?? false
         twinID = try? c.decodeIfPresent(UUID.self, forKey: .twinID)
         lifted = try? c.decodeIfPresent(UUID.self, forKey: .lifted)
+        unseen = try? c.decodeIfPresent(Bool.self, forKey: .unseen)
     }
 }
 

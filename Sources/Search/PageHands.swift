@@ -86,7 +86,9 @@ enum PageScripts {
       var yes = (el.type || '').toLowerCase() === 'password' ||
         /(^|\s)(cc-|one-time-code|current-password|new-password)/.test(ac) ||
         /pass|pwd|otp|one.?time|2fa|totp|verification.?code|security.?code|cvc|cvv|csc|card.?(number|num|no)|cc.?num|\bpin\b/i.test(said);
-      if (yes) SECRETS.add(el);
+      // Forms' script watches for a "show password" swap from the first
+      // secret on (FormRelay.script, watchSwaps).
+      if (yes) { SECRETS.add(el); if (typeof globalThis.__searchWatchSwaps === 'function') globalThis.__searchWatchSwaps(); }
       return yes;
     }
     function editable(el) {
@@ -162,6 +164,48 @@ enum PageScripts {
     private static let touchBody = #"""
     (function (key, snap, i, how, text, replace, strict) {
       function no(code, message) { return JSON.stringify({ error: code, message: message }); }
+      // The press about to come takes the focus from the field that has it,
+      // and a page may draw the element again as the field lets go: Apple's
+      // contact form puts a new text node in its button's label on every
+      // blur. WebKit, Safari's too, gives no click to a press whose text
+      // node is gone when it ends, so Send message did nothing; Chrome and
+      // Firefox click (w3c/pointerevents#576). For an agent's click only, a
+      // press and release that both land on the element, while the element
+      // itself was drawn again, and bring no click get the element's click.
+      // Only then: a page that merely hides the click from us must not see
+      // its button pressed twice. The watch ends at the first release, or
+      // after a second if the press never comes (a stopped agent).
+      function watchPress(el) {
+        var pressed = false, clicked = false, redrawn = false, seen = null;
+        function on(e) { return e.composedPath ? e.composedPath().indexOf(el) >= 0 : el.contains(e.target); }
+        function down(e) {
+          pressed = on(e);
+          if (pressed && !seen) {
+            seen = new MutationObserver(function () { redrawn = true; });
+            seen.observe(el, { childList: true, characterData: true, subtree: true });
+          }
+        }
+        function click(e) { if (on(e)) clicked = true; }
+        function up(e) {
+          if (seen && seen.takeRecords().length) redrawn = true;
+          var landed = pressed && redrawn && on(e);
+          setTimeout(function () {
+            done();
+            if (landed && !clicked && el.isConnected && !el.disabled) el.click();
+          }, 0);
+        }
+        function done() {
+          removeEventListener('mousedown', down, true);
+          removeEventListener('mouseup', up, true);
+          removeEventListener('click', click, true);
+          if (seen) seen.disconnect();
+          clearTimeout(late);
+        }
+        addEventListener('mousedown', down, true);
+        addEventListener('mouseup', up, true);
+        addEventListener('click', click, true);
+        var late = setTimeout(done, 1000);
+      }
       var kept = globalThis[key];
       if (!kept || kept.snap !== snap) return no('stale_element', 'The page has changed since that read_page');
       var el = kept.els[i];
@@ -200,6 +244,7 @@ enum PageScripts {
           q = parts.join(' > ');
           if (document.querySelector(q) !== el) q = null;
         }
+        watchPress(el);
         return JSON.stringify({ ok: true, selector: q, at: [Math.round(x), Math.round(y)] });
       }
       if (how === 'press') { el.click(); return JSON.stringify({ ok: true }); }
@@ -207,7 +252,34 @@ enum PageScripts {
         el.scrollIntoView({ block: 'center', inline: 'nearest' });
         return JSON.stringify({ ok: true, scrollY: Math.round(scrollY) });
       }
-      if (!editable(el)) return no('not_editable', 'That element is not a text field');
+      // Whether a checkbox, radio or switch is on: for fill, which clicks
+      // one only when it isn't already as asked.
+      if (how === 'state') {
+        var on = el.tagName === 'INPUT' && /^(checkbox|radio)$/i.test(el.type || '') ? el.checked
+          : el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-pressed') === 'true' ||
+            el.getAttribute('aria-selected') === 'true';
+        return JSON.stringify({ ok: true, on: !!on });
+      }
+      // A list to choose from: the option whose label (or value) is the text,
+      // chosen as a person's pick is, with the events that follow one.
+      if (el.tagName === 'SELECT' && (how === 'set' || how === 'verify')) {
+        if (el.disabled) return no('not_editable', 'That list is disabled');
+        var wantOpt = String(text == null ? '' : text).replace(/\s+/g, ' ').trim().toLowerCase();
+        var opts = Array.prototype.slice.call(el.options);
+        var opt = opts.filter(function (o) { return o.label.replace(/\s+/g, ' ').trim().toLowerCase() === wantOpt; })[0] ||
+          opts.filter(function (o) { return o.value.toLowerCase() === wantOpt; })[0];
+        if (!opt) return no('no_option', 'No option says that: ' + opts.slice(0, 12).map(function (o) { return o.label.trim(); }).join(', ') +
+          (opts.length > 12 ? ', … (' + opts.length + ' in all)' : ''));
+        if (opt.disabled) return no('not_editable', 'That option is disabled');
+        if (how === 'set' && !opt.selected) {
+          el.focus();
+          opt.selected = true;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        return JSON.stringify({ ok: true, verified: opt.selected, chose: opt.label.trim().slice(0, 80) });
+      }
+      if (!editable(el) && !(how === 'submit' && el.tagName === 'SELECT')) return no('not_editable', 'That element is not a text field');
       if (el.disabled || el.readOnly) return no('not_editable', 'That field is disabled or read-only');
       var before = el.isContentEditable ? el.textContent : el.value;
       var want = replace ? text : before + text;
@@ -370,7 +442,8 @@ enum PageScripts {
     }
 
     /// One element of the last read under `key`: "click", "press", "scroll",
-    /// "focus", "set", "submit", "verify" or "check". `strict` refuses file
+    /// "focus", "set" (a list's option too), "submit", "verify" or "state"
+    /// (whether a checkbox, radio or switch is on). `strict` refuses file
     /// fields. A nil text for "verify" checks against what "focus" kept.
     static func touch(key: String, snap: Int, index: Int, how: String, text: String?,
                       replace: Bool, strict: Bool = false) -> String {
@@ -380,6 +453,92 @@ enum PageScripts {
     static func check(_ condition: [String: Any]) -> String {
         call(checkBody, [condition])
     }
+
+    /// One element found by a CSS selector ("css") or by what it says
+    /// ("text": its name, as a read gives it: label, words, aria-label or
+    /// placeholder; the same words whole before a part of them, a control
+    /// before a heading), visible, first in the document. Added to the read
+    /// kept under `key` when that is still read `snap`, so the handles
+    /// before go on working; otherwise it starts read `next`.
+    static func locate(key: String, snap: Int, next: Int, how: String, want: String) -> String {
+        call(#"""
+        (function (key, snap, next, how, want) {
+          function no(code, message) { return JSON.stringify({ error: code, message: message }); }
+          var el = null, hits = 0, said = JSON.stringify(String(want).slice(0, 80));
+          if (how === 'css') {
+            var all;
+            try { all = document.querySelectorAll(want); } catch (e) { return no('bad_selector', 'Not a CSS selector: ' + said); }
+            for (var i = 0; i < all.length; i++) if (visible(all[i])) { hits++; if (!el) el = all[i]; }
+            if (!el && all.length) return no('not_visible', 'What ' + said + ' matches is hidden');
+          } else {
+            var w = squash(want).toLowerCase(), exact = [], part = [];
+            if (!w) return no('bad_request', 'Say what the element says');
+            candidates().forEach(function (c) {
+              var r = wanted(c);
+              if (!r || !visible(c)) return;
+              var n = name(c).toLowerCase();
+              if (n === w) exact.push(c); else if (n.indexOf(w) !== -1) part.push(c);
+            });
+            var pool = exact.length ? exact : part;
+            hits = pool.length;
+            el = pool.filter(function (c) { return wanted(c) !== 'heading'; })[0] || pool[0] || null;
+          }
+          if (!el) return no('not_found', 'Nothing visible on the page ' + (how === 'css' ? 'matches ' : 'says ') + said);
+          var out = { ok: true, role: wanted(el) || role(el), name: name(el).slice(0, 80) };
+          var kept = globalThis[key];
+          if (kept && kept.snap === snap) { kept.els.push(el); out.snap = snap; out.index = kept.els.length - 1; }
+          else { globalThis[key] = { snap: next, els: [el] }; out.snap = next; out.index = 0; }
+          return JSON.stringify(out);
+        })
+        """#, [key, snap, next, how, want])
+    }
+
+    /// The words of the first visible element a CSS selector matches, or of
+    /// the whole page: what the page shows, as read_page's text is (a
+    /// field's value is no part of it).
+    static func text(css: String?, longest: Int) -> String {
+        call(#"""
+        (function (css, longest) {
+          function no(code, message) { return JSON.stringify({ error: code, message: message }); }
+          var el = document.body;
+          if (css) {
+            var all, said = JSON.stringify(String(css).slice(0, 80));
+            try { all = document.querySelectorAll(css); } catch (e) { return no('bad_selector', 'Not a CSS selector: ' + said); }
+            el = null;
+            for (var i = 0; i < all.length && !el; i++) if (visible(all[i])) el = all[i];
+            if (!el) return no('not_found', 'Nothing visible on the page matches ' + said);
+          }
+          var text = el ? String(el.innerText || '') : '';
+          var out = { text: text.slice(0, longest), url: location.href, title: document.title };
+          if (text.length > longest) out.cut = text.length;
+          return JSON.stringify(out);
+        })
+        """#, [css ?? NSNull(), longest])
+    }
+
+    /// Which document the tab has now, and how far along it is: for waiting
+    /// on a new page's DOMContentLoaded rather than its every image.
+    static let ready = "JSON.stringify({ r: document.readyState, o: performance.timeOrigin, u: location.href })"
+
+    /// Resolves once the document has gone `quiet` ms without a change to
+    /// its DOM (and is past loading), or after `cap` ms whatever happens:
+    /// for callAsyncJavaScript, after an action, instead of a fixed wait.
+    static let quiet = #"""
+    return await new Promise(function (done) {
+      var start = performance.now(), last = start, watch = null;
+      try {
+        watch = new MutationObserver(function () { last = performance.now(); });
+        watch.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      } catch (e) {}
+      (function tick() {
+        var now = performance.now();
+        if ((now - last >= quiet && document.readyState !== 'loading') || now - start >= cap) {
+          if (watch) watch.disconnect();
+          done(true);
+        } else setTimeout(tick, 8);
+      })();
+    });
+    """#
 
 
     /// The page scrolled by so many CSS pixels, or to its "top" or "bottom".
@@ -532,6 +691,16 @@ final class PageRoom {
     func putBack() {
         guard let window, window.frame.origin != Self.far else { return }
         window.setFrameOrigin(Self.far)
+    }
+
+    /// A page counted as seen whatever covers its window (`always`), or
+    /// seen only when it is again: WebKit's own occlusion check, which
+    /// takes a window off every screen for one nobody sees.
+    static func seen(_ web: WKWebView, always: Bool) {
+        let occlusion = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
+        guard web.responds(to: occlusion) else { return }
+        typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
+        unsafeBitCast(web.method(for: occlusion), to: Setter.self)(web, occlusion, !always)
     }
 
     /// Only a script's or an agent's tab, and only while it has no window.

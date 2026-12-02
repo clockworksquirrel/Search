@@ -80,7 +80,7 @@ enum IconTiles {
         var marks: [String] = []
         if tab.shy { marks.append("Private") }
         if tab.recording { marks.append("Recording") }
-        if !tab.loading && tab.muted { marks.append("Muted") } else if !tab.loading && tab.noisy { marks.append("Playing sound") }
+        if !tab.nav.loading && tab.muted { marks.append("Muted") } else if !tab.nav.loading && tab.noisy { marks.append("Playing sound") }
         if !marks.isEmpty { lines.append(marks.joined(separator: " · ")) }
         return lines.joined(separator: "\n")
     }
@@ -93,6 +93,7 @@ struct IconTile: View {
     @ObservedObject var browser: Browser
     @ObservedObject var prefs: Preferences
     @ObservedObject var tab: Tab
+    @ObservedObject var nav: Navigation
     let live: Bool
     let pill: Namespace.ID
     let close: () -> Void
@@ -111,9 +112,14 @@ struct IconTile: View {
     @State private var me = UUID()
 
     private var tip: String { IconTiles.tip(tab, address: AtRest.said(tab.restAddress, always: true)) }
-    private var speaker: Bool { !tab.loading && (tab.noisy || tab.muted) }
+    private var speaker: Bool { CornerSpeaker.shows(for: tab) }
     private var closable: Bool { interactive && live && tab.pin == nil }
     private var crossShows: Bool { closable && dwelled && (hovering || overCross) }
+    /// Close button in the middle of the icon (#1972): the tab you're on
+    /// trades its mark for a big × the moment the pointer is over it, and a
+    /// click there closes it, as before idea 1312. Off unless turned on.
+    private var middle: Bool { prefs.iconCrossInMiddle }
+    private var middleCrossShows: Bool { middle && closable && hovering }
 
     /// How long the pointer stays on the tab you're on before its cross
     /// shows: a pass over the column, or a click for the address, is quicker.
@@ -127,9 +133,15 @@ struct IconTile: View {
     var body: some View {
         let _ = Bench.count("row")
         ZStack {
-            if interactive, let number = shortcutNumbers[tab.id] {
+            if middleCrossShows {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(Palette.muted)
+                    .frame(width: 15, height: 15)
+                    .background(Palette.ink.opacity(0.07), in: Circle())
+            } else if interactive, let number = shortcutNumbers[tab.id] {
                 TabShortcutNumber(number: number)
-            } else if tab.loading {
+            } else if nav.loading {
                 Ring()
             } else if tab.isBlank {
                 Image(systemName: "plus.magnifyingglass")
@@ -138,7 +150,8 @@ struct IconTile: View {
             } else {
                 // The strip shows what the rows with titles would, letters
                 // or icons; icons only has always shown icons.
-                Mark(icon: prefs.narrowStrip && prefs.glyph == .letters ? nil : tab.icon, letter: tab.monogram, size: 16, dim: tab.asleep)
+                Mark(icon: prefs.narrowStrip && prefs.glyph == .letters ? nil : tab.icon, letter: tab.monogram, size: 16, dim: tab.looksAsleep,
+                     backdrop: tab.pin != nil)
                     .opacity(live || hovering ? 1 : 0.85)
             }
         }
@@ -147,7 +160,13 @@ struct IconTile: View {
         // tile cannot close it with that same press; and only after the
         // dwell, in the corner, so neither can a click for its address.
         .overlay(alignment: .topLeading) {
-            if closable { cross }
+            if closable && !middle { cross }
+        }
+        .overlay {
+            if closable && middle {
+                CloseClick(armed: middleCrossShows, act: close)
+                    .frame(width: 22, height: 22)
+            }
         }
         .overlay(alignment: .topTrailing) {
             if tab.recording {
@@ -189,8 +208,8 @@ struct IconTile: View {
         .modifier(OptionClick { if interactive { browser.optionClick(tab) } })
         .overlay { if interactive { MiddleClick(act: close) } }
         .onHover { over in hovering = over }
-        .task(id: closable && (hovering || overCross)) {
-            guard closable && (hovering || overCross) else { dwelled = false; return }
+        .task(id: closable && !middle && (hovering || overCross)) {
+            guard closable && !middle && (hovering || overCross) else { dwelled = false; return }
             try? await Task.sleep(for: Self.crossDwell)
             if !Task.isCancelled { dwelled = true }
         }
@@ -238,15 +257,14 @@ struct IconTile: View {
         .accessibilityAction(named: "Close tab") { if interactive { close() } }
         .animation(nil, value: hovering)
         .animation(Motion.quick, value: crossShows)
-        .animation(Motion.quick, value: tab.loading)
+        .animation(Motion.quick, value: nav.loading)
         .animation(Motion.quick, value: speaker)
         .animation(Motion.quick, value: tab.recording)
         .transition(.scale(scale: 0.9).combined(with: .opacity))
     }
 
-    /// Put away rather than closed, in a group (Browser.closeTab).
     private var cross: some View {
-        Image(systemName: browser.putsAway(tab) ? "minus" : "xmark")
+        Image(systemName: "xmark")
             .font(.system(size: 6.5, weight: .bold))
             .foregroundStyle(Palette.muted)
             .frame(width: Self.crossFrame.width, height: Self.crossFrame.height)
@@ -275,8 +293,13 @@ struct IconTile: View {
 
 /// The speaker of a tile: small, in its bottom corner, on a disc of the
 /// column's ground so it reads over any mark. A press mutes or unmutes.
-private struct CornerSpeaker: View {
+/// A pinned square wears it too, in the column and across the top (idea 1328).
+struct CornerSpeaker: View {
     @ObservedObject var tab: Tab
+
+    /// Whether a tile or a square of `tab` wears it: its page plays sound,
+    /// or was muted, and isn't on its way (the ring has the place then).
+    static func shows(for tab: Tab) -> Bool { !tab.nav.loading && (tab.noisy || tab.muted) }
 
     var body: some View {
         Button(action: tab.toggleMute) {
@@ -346,8 +369,8 @@ struct IconPair: View {
     }
 
     private func half(_ tab: Tab) -> some View {
-        IconTile(browser: browser, prefs: prefs, tab: tab, live: focused == tab.id, pill: pill,
-                 close: { browser.closeTab(tab) }, interactive: interactive, half: true)
+        IconTile(browser: browser, prefs: prefs, tab: tab, nav: tab.nav, live: focused == tab.id, pill: pill,
+                 close: { browser.close(tab) }, interactive: interactive, half: true)
             .opacity(separation.leaving.map { leaving in leaving != tab.id && pages.contains { $0.id == leaving } } == true ? 0.35 : 1)
             .background {
                 if focused == tab.id {

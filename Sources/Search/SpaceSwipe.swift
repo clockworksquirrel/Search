@@ -27,10 +27,9 @@ final class SpaceSwipe {
     /// The glide after a swipe that was taken, which is taken too.
     private var gliding = false
     private var gathered = CGSize.zero
-    /// When the wheel last turned over the bar, whether a space came of it
-    /// or not. A spin of the wheel is a run of notches close together, and
-    /// it brings one space: the next waits for the wheel to have rested.
-    private var notched = Date.distantPast
+    /// A mouse's wheel over the tabs, as steps between spaces: each notch
+    /// one, however quickly they come (SpaceWheel.swift).
+    private var wheel = WheelSteps()
     /// Until when a new gesture is let go by: the hand that just brought a
     /// space is often still moving, and its next stroke would take one more.
     private var resting = Date.distantPast
@@ -85,13 +84,15 @@ final class SpaceSwipe {
         self.browser = browser
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            MainActor.assumeIsolated { SpaceSwipe.shared.takes(event) } ? nil : event
+            MainActor.assumeIsolated { SpaceSwipe.shared.turnsRun(event) || SpaceSwipe.shared.takes(event) } ? nil : event
         }
         buttons = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .swipe]) { event in
             MainActor.assumeIsolated { SpaceSwipe.shared.pressed(event) } ? nil : event
         }
         // ⌃1–⌃9 go on from the space on its way in (Browser.goToSpace).
-        interrupts = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { event in
+        interrupts = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .tabletProximity]) { event in
+            MainActor.assumeIsolated { PenPan.note(event) }
+            if event.type == .tabletProximity { return event }
             if event.type != .keyDown || !event.modifierFlags.contains(.control) {
                 MainActor.assumeIsolated { SpaceSwipe.shared.interrupted() }
             }
@@ -100,6 +101,7 @@ final class SpaceSwipe {
         // The pointer setting off once the rows stand still: the hand is
         // going for a tab, not on to another space (landSoon).
         pointer = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { event in
+            MainActor.assumeIsolated { PenPan.note(event) }
             if abs(event.deltaX) + abs(event.deltaY) > 2 {
                 MainActor.assumeIsolated { SpaceSwipe.shared.reached() }
             }
@@ -146,7 +148,7 @@ final class SpaceSwipe {
 
     /// One space on (1) or back (-1), from a button or a swipe over the tabs.
     private func go(_ step: Int, _ event: NSEvent) -> Bool {
-        guard let browser = Browsers.browser(for: window(of: event)), !browser.isPopup, browser.prefs.usesSpaces,
+        guard let browser = Browsers.browser(for: window(of: event)), !browser.isPopup, browser.showsSpaces,
               !browser.folded || browser.peeking, overTabs(event, in: browser), !overEditing(event) else { return false }
         self.browser = browser
         let here = shown(browser)
@@ -202,11 +204,19 @@ final class SpaceSwipe {
             }
             guard let next = Browsers.front, next !== browser, next.spaceID == space else { return }
             self.browser = next
-            next.spaceStep = step
-            guard !Motion.reduced else { return }
-            next.spaceSwipe = CGFloat(step) * width
-            SwipeGlide.start(next, to: 0)
+            SpaceSwipe.arrive(next, step: step)
         }
+    }
+
+    /// Another profile's window just come in place of this one (leave, and
+    /// ⌃1–⌃9 or the menu through Browser.goToSpace): its rows glide in
+    /// from the side `step` says, as a space's of the same profile do.
+    /// With Reduce Motion they are simply there.
+    static func arrive(_ next: Browser, step: Int) {
+        next.spaceStep = step
+        guard !Motion.reduced else { return }
+        next.spaceSwipe = CGFloat(step) * page(next)
+        SwipeGlide.start(next, to: 0)
     }
 
     /// Space `id` brought in from the side `step` says: its page in front at
@@ -281,6 +291,13 @@ final class SpaceSwipe {
             browser.showAhead(id)
         }) { [weak self, weak browser] in
             guard let self, let browser, browser.spaceComing == id || id == browser.spaceID else { return }
+            // A web page the stage took halfway, at once. Search's own pages
+            // and an empty tab are SwiftUI's to draw, which nothing told:
+            // the last space's page stayed until the space was taken, a
+            // second after the key (#1845). Told now the rows stand still,
+            // not halfway: built there, a long Settings page held the slide,
+            // a third of a second the first time.
+            browser.aheadDrawn.value += 1
             self.landSoon(browser)
         }
     }
@@ -367,11 +384,8 @@ final class SpaceSwipe {
     /// snaps back without moving (Motion.settle).
     private func carry(_ browser: Browser, to offset: CGFloat, then arrived: @escaping () -> Void) {
         guard !Motion.reduced else { return arrived() }
-        withAnimation(.easeOut(duration: 0.22), completionCriteria: .removed) {
-            browser.spaceSwipe = offset
-        } completion: {
-            arrived()
-        }
+        // A frame at a time: animated by SwiftUI, the rows made for where the map parks a page a whole page away, off to the right.
+        SwipeGlide.start(browser, to: offset, speed: letGoSpeed, done: arrived)
     }
 
     /// Where the tabs are: the column, or the bar across the top.
@@ -384,6 +398,49 @@ final class SpaceSwipe {
                 : point.x < browser.prefs.columnWidth
         }
         return point.y > window.frame.height - Metrics.strip
+    }
+
+    /// A mouse's wheel up or down over the run of tabs across the top, when
+    /// it holds more than it shows: given to the run's scroll view sideways
+    /// (WheelSteps.sideways, idea 1702). True when it was.
+    func turnsRun(_ event: NSEvent) -> Bool {
+        guard let window = window(of: event), let over = Browsers.browser(for: window) else { return false }
+        let point = point(of: event)
+        let run = over.topRun
+        // The run's frame is SwiftUI's, from the window's top left.
+        let flipped = CGPoint(x: point.x, y: window.frame.height - point.y)
+        guard WheelSteps.sideways(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
+                                  precise: event.hasPreciseScrollingDeltas, phase: event.phase,
+                                  momentum: event.momentumPhase, sidebar: over.prefs.sidebar,
+                                  overflowing: run.overflowing, overRun: run.frame.contains(flipped)),
+              let content = window.contentView,
+              let scroller = Self.scrollView(at: content.convert(point, from: nil), in: content) else { return false }
+        Self.shift(scroller, by: WheelSteps.runShift(dy: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas))
+        return true
+    }
+
+    /// Moves a scroll view's content sideways `by` points, within its ends.
+    static func shift(_ scroller: NSScrollView, by: CGFloat) {
+        guard let document = scroller.documentView else { return }
+        let clip = scroller.contentView
+        var origin = clip.bounds.origin
+        origin.x = WheelSteps.runOrigin(at: origin.x, by: by, content: document.frame.width, shown: clip.bounds.width)
+        guard origin.x != clip.bounds.origin.x else { return }
+        clip.scroll(to: origin)
+        scroller.reflectScrolledClipView(clip)
+    }
+
+    /// The scroll view that goes sideways under a point of `content`.
+    static func scrollView(at point: NSPoint, in content: NSView) -> NSScrollView? {
+        var view = content.hitTest(point)
+        while let at = view {
+            if let scroller = at as? NSScrollView,
+               let document = scroller.documentView, document.frame.width > scroller.contentView.bounds.width + 0.5 {
+                return scroller
+            }
+            view = at.superview
+        }
+        return nil
     }
 
     /// Over the field being typed in, the address in the column or a tab's
@@ -412,26 +469,29 @@ final class SpaceSwipe {
     private func takes(_ event: NSEvent) -> Bool {
         // The window the fingers are over, at the start of a gesture or a
         // turn of the wheel; the rest of a gesture stays with it.
-        if event.phase == .began || !event.hasPreciseScrollingDeltas, let over = Browsers.browser(for: window(of: event)) {
+        let wheeled = WheelSteps.isWheel(precise: event.hasPreciseScrollingDeltas, phase: event.phase, momentum: event.momentumPhase)
+        if event.phase == .began || wheeled, let over = Browsers.browser(for: window(of: event)) {
             browser = over
         }
-        guard let browser, browser.prefs.usesSpaces, !browser.folded || browser.peeking else { return false }
+        guard let browser, browser.showsSpaces, !browser.folded || browser.peeking else { return false }
         // A mouse wheel over the tabs: a notch along the spaces' axis — up or down
         // in the bar, sideways in the column — brings one space. In the column
         // only a notch more sideways than up or down: scrolling the tabs is
         // never taken for it. A sideways notch brings the space two fingers
         // swiping the same way would: a wheel turned that way sends the
         // opposite sign to their stroke's, so its dx is read the other way.
-        if !event.hasPreciseScrollingDeltas {
-            let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
-            let step = browser.prefs.sidebar ? (abs(dx) > abs(dy) ? -dx : 0) : dy
-            guard step != 0, overTabs(event, in: browser), !overEditing(event) else { return false }
-            let now = Date()
-            let rested = now.timeIntervalSince(notched) > 0.3 && now > resting
-            notched = now
-            guard rested else { return true }
+        // Every notch one space, turned however quickly, and a wheel its
+        // driver smooths into points (Logi Options+) the same (WheelSteps):
+        // a spin used to bring one, and then wait for the wheel to rest.
+        if wheeled {
+            // A pen's pan carries the spaces the way it carries the page (PenPan).
+            let pen = PenPan.isPen(event)
+            let along = WheelSteps.along(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, sidebar: browser.prefs.sidebar, pen: pen)
+            guard along != 0, overTabs(event, in: browser), !overEditing(event) else { return false }
+            let step = wheel.feed(along, notched: !event.hasPreciseScrollingDeltas, pen: pen, at: CACurrentMediaTime())
+            guard step != 0 else { return true }
             let here = shown(browser)
-            let target = here + (step < 0 ? 1 : -1)
+            let target = here + step
             if let other = beyond(browser, target) {
                 leave(browser, for: other, step: target - here)
             } else if target >= 0, target <= furthest(browser) {
@@ -584,7 +644,9 @@ final class SpaceSwipe {
         // Fingers to the left, or up, bring what is next.
         let target = cancelled || !far ? here : here + (travel < 0 ? 1 : -1)
         if target != here, let other = beyond(browser, target) {
+            letGoSpeed = speed
             leave(browser, for: other, step: target - here)
+            letGoSpeed = nil
             return
         }
         guard target != here, target >= 0, target <= furthest(browser, stroke: true) else {
@@ -839,6 +901,7 @@ struct SwipeHides: ViewModifier {
 
     func body(content: Content) -> some View {
         content.opacity(side.value == 0 ? 1 : 0)
+            .environment(\.pageInSight, side.value == 0)
     }
 }
 
@@ -902,6 +965,7 @@ struct SwipeShift: ViewModifier {
             // tab loading — drew the window again at every frame, for as
             // long as the tab took (idea 847).
             .opacity(parked ? 0 : 1)
+            .environment(\.pageInSight, !parked)
     }
 
     private var parked: Bool {

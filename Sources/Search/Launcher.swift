@@ -13,7 +13,10 @@ import SwiftUI
 // the active app.
 //
 // Only while Search isn't in front with a window: there the key is given
-// back to the page, and ⌘L is the field (see standsAside).
+// back to the page, and ⌘L is the field (see standsAside) — unless Return
+// opens a small window, which ⌘L can't: then the key is the launcher's in
+// Search too (idea 1446). Or unless Also with Search in front is on, for one
+// key that brings the same field up everywhere (#1970).
 //
 // Its own field and list, not a window's. A window's field shows wherever
 // its browser says it is editing, and on every blank tab, so one shared with
@@ -31,6 +34,13 @@ struct LauncherKey: Codable, Equatable {
 
     /// What Settings offers in one click: Spotlight's key, with ⇧.
     static let suggested = LauncherKey(combo: KeyCombo("space", shift: true), code: 49)
+
+    /// A key the launcher, which listens everywhere, may have: not one of
+    /// the Mac's, nor Spotlight's ⌘Space, which a command inside Search may
+    /// have (#1956) but a key held across the whole Mac would take from it.
+    static func allows(_ combo: KeyCombo) -> Bool {
+        !KeyCombo.isReserved(combo) && combo != KeyCombo("space")
+    }
 }
 
 @MainActor
@@ -61,6 +71,9 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
     /// The window whose profile answers what is typed, and that Return goes
     /// to: the one in front when the key was pressed.
     private weak var target: Browser?
+    /// The app in front when the field came up over it, for Escape to give
+    /// it back: none when it was Search itself (idea 1449).
+    private var previous: NSRunningApplication?
     private var panel: LauncherPanel?
     private var keys: Any?
     private var clicks: Any?
@@ -81,9 +94,12 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
 
     /// With a window of Search's in front, the key is the page's: the field
     /// over it is ⌘L's. Everywhere else — another app in front, Search
-    /// minimised or with no window — it is the launcher's.
-    nonisolated static func standsAside(active: Bool, windowShowing: Bool) -> Bool {
-        active && windowShowing
+    /// minimised or with no window — it is the launcher's. And there too
+    /// when Return opens a small window (`little`): ⌘L's field opens pages
+    /// in the window's tabs, so standing aside left no way to the small
+    /// window with Search in front (idea 1446).
+    nonisolated static func standsAside(active: Bool, windowShowing: Bool, little: Bool = false) -> Bool {
+        active && windowShowing && !little
     }
 
     /// A browser window on screen, not in the Dock.
@@ -99,7 +115,8 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
     var wants: Bool {
         let prefs = Shared.prefs
         guard prefs.launcher, prefs.launcherKey != nil, !ShortcutStore.shared.recording else { return false }
-        return up || !Self.standsAside(active: NSApp.isActive, windowShowing: Self.windowShowing)
+        return up || !Self.standsAside(active: NSApp.isActive, windowShowing: Self.windowShowing,
+                                       little: prefs.launcherLittle || prefs.launcherInSearch)
     }
 
     /// Once, at launch: the key follows the switch, the key chosen, and
@@ -124,6 +141,12 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
         prefs.$launcher.dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { self?.refresh() }
         }.store(in: &bag)
+        prefs.$launcherLittle.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.refresh() }
+        }.store(in: &bag)
+        prefs.$launcherInSearch.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.refresh() }
+        }.store(in: &bag)
         prefs.$launcherKey.dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { self?.check() }
         }.store(in: &bag)
@@ -136,7 +159,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
     private func noticed(_ note: Notification) {
         // Search brought forward some other way — its Dock icon, a link —
         // with the field up over the app it left: the field goes too.
-        if note.name == NSApplication.didBecomeActiveNotification, up { dismiss() }
+        if note.name == NSApplication.didBecomeActiveNotification, up { dismiss(away: .searchCame) }
         // After a window closing has closed.
         DispatchQueue.main.async { [weak self] in self?.refresh() }
     }
@@ -145,7 +168,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
     func refresh() {
         let prefs = Shared.prefs
         if !prefs.launcher || prefs.launcherKey == nil {
-            if up { dismiss(keeping: false) }
+            if up { dismiss(keeping: false, away: .elsewhere) }
             refusal = nil
         }
         guard wants, !Self.benchDriven, let key = prefs.launcherKey else {
@@ -179,6 +202,27 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
 
     func toggle() { up ? dismiss() : show() }
 
+    /// How the field went away.
+    enum Away {
+        /// Escape, ⌘W, the key again, a click beside the field: nowhere.
+        case put
+        /// Return: a page, a tab or a command, in Search.
+        case opened
+        /// Another window or app took the keys, or a click landed in one.
+        case elsewhere
+        /// Search brought forward some other way.
+        case searchCame
+    }
+
+    /// Whether the app the field came up over is given the front back: only
+    /// when the field was put away with nothing opened, over an app that
+    /// wasn't Search. A click in another app goes to that app, and Search
+    /// left in front stays (idea 1449).
+    nonisolated static func handsBack(_ away: Away, previous: pid_t?, own: pid_t) -> Bool {
+        guard away == .put, let previous else { return false }
+        return previous != own
+    }
+
     func show() {
         guard Shared.prefs.launcher, !up else { return }
         target = Browsers.front.flatMap { $0.isPopup ? nil : $0 } ?? Browsers.primary ?? SceneSlot.shared.browser
@@ -194,14 +238,19 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
 
     /// Put away. What was typed waits for the next time, unless it went
     /// somewhere.
-    func dismiss(keeping: Bool = true) {
+    func dismiss(keeping: Bool = true, away: Away = .put) {
         guard up else { return }
+        let before = previous
+        previous = nil
         draft = keeping ? typed : ""
         up = false
         typed = ""
         offers = []
         ending = nil
         picked = nil
+        if let before, Self.handsBack(away, previous: before.processIdentifier, own: getpid()) {
+            Self.handBack(to: before)
+        }
         panel?.orderOut(nil)
         if let clicks { NSEvent.removeMonitor(clicks) }
         clicks = nil
@@ -211,17 +260,36 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if up { dismiss() }
+        if up { dismiss(away: .elsewhere) }
+    }
+
+    /// The panel takes the keys without making Search the active app, but
+    /// put away it left them to a window of Search's, which came in front of
+    /// the app the field was over. That app is asked forward again, handed
+    /// the front as macOS 14 wants, and asked once more a moment later if
+    /// Search is still the one in front.
+    private static func handBack(to app: NSRunningApplication) {
+        guard !app.isTerminated else { return }
+        NSApp.yieldActivation(to: app)
+        app.activate(from: .current, options: [])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            guard !app.isTerminated, !shared.up,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
+            else { return }
+            app.activate()
+        }
     }
 
     private func present() {
+        let front = NSWorkspace.shared.frontmostApplication
+        previous = front?.processIdentifier == getpid() ? nil : front
         let panel = self.panel ?? makePanel()
         self.panel = panel
         panel.present()
         // A click anywhere else: in another app's window, the panel never
         // sees it, but this does.
         clicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dismiss() }
+            MainActor.assumeIsolated { self?.dismiss(away: .elsewhere) }
         }
     }
 
@@ -384,7 +452,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
 
         if let chosen, let id = chosen.tab,
            let owner = Browsers.all.first(where: { browser in browser.tabs.contains { $0.id == id } }) {
-            dismiss(keeping: false)
+            dismiss(keeping: false, away: .opened)
             go(to: id, in: owner)
             comeForward()
             return
@@ -392,7 +460,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
 
         // A command is only ever on top, and there it is what Return does.
         if address == nil, case .command(let command) = (chosen ?? offers.first)?.kind {
-            dismiss(keeping: false)
+            dismiss(keeping: false, away: .opened)
             let browser = Browsers.ensureWindow()
             command.run(on: browser)
             Self.bringUp(browser)
@@ -414,7 +482,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
             refusals += 1
             return
         }
-        dismiss(keeping: false)
+        dismiss(keeping: false, away: .opened)
         // search://settings and the rest: the page's own tab, one of each.
         if let page = InternalPage(url: url) {
             let browser = Browsers.ensureWindow()
@@ -695,9 +763,13 @@ private struct LauncherField: NSViewRepresentable {
             case #selector(NSResponder.cancelOperation(_:)):
                 launcher.dismiss()
                 return true
-            case #selector(NSResponder.deleteWordBackward(_:)):
-                // ⌥⌫ over an offered ending lets go of it and takes the last
-                // word typed, as in the window's field.
+            case #selector(NSResponder.deleteWordBackward(_:)),
+                 #selector(NSResponder.deleteToBeginningOfLine(_:)):
+                // ⌥⌫ or ⌘⌫ over an offered ending lets go of it and takes the
+                // last word typed, or the line, as in the window's field.
+                // Left to the text view they only took the selected ending,
+                // which the field then offered again: ⌘⌫ did nothing until a
+                // letter was taken with ⌫ (idea 1334).
                 deleting = true
                 let selected = textView.selectedRange()
                 guard launcher.ending != nil, selected.length > 0,
@@ -705,7 +777,11 @@ private struct LauncherField: NSViewRepresentable {
                 else { return false }
                 textView.delete(nil)
                 deleting = true
-                textView.deleteWordBackward(nil)
+                if command == #selector(NSResponder.deleteWordBackward(_:)) {
+                    textView.deleteWordBackward(nil)
+                } else {
+                    textView.deleteToBeginningOfLine(nil)
+                }
                 return true
             case #selector(NSResponder.deleteBackward(_:)),
                  #selector(NSResponder.deleteForward(_:)),
@@ -793,7 +869,7 @@ struct LauncherKeyBox: View {
         }
         guard let combo = KeyCombo(event: event) else { return }
         guard combo.isUsable else { return say("Add ⌘, ⌥ or ⌃") }
-        guard !KeyCombo.isReserved(combo) else { return say("Can’t be used") }
+        guard LauncherKey.allows(combo) else { return say("Can’t be used") }
         guard !HotKey.usedByMacOS(code: event.keyCode, modifiers: HotKey.modifiers(of: combo)) else {
             return say("Used by macOS")
         }

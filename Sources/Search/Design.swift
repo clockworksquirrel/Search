@@ -81,6 +81,11 @@ struct Greys {
     /// The faintest ink, New tab's, the same way: on Vivid the opaque grey
     /// all but vanished into the colour.
     let faint: Color
+    /// The hover of something that rests on `tile` (a pinned square): a
+    /// step above it, short of `pinLive`. The plain `hover` is no darker
+    /// than `tile` on the white (0.035 against 0.035), so a pin under the
+    /// pointer didn't change at all.
+    var tileHover: Color { wash }
 
     // Black in a light window, white in a dark one, at the strength that
     // lands on the same grey as Palette's over the ground they lie on (the
@@ -112,6 +117,58 @@ extension EnvironmentValues {
     var greys: Greys {
         get { self[GreysKey.self] }
         set { self[GreysKey.self] = newValue }
+    }
+}
+
+/// The Mac's Increase contrast (System Settings › Accessibility › Display),
+/// followed as it changes. SwiftUI's colorSchemeContrast says it too, but a
+/// window given an appearance of its own (Settings › Appearance) may not be
+/// told, so the system's say-so is read as well.
+@MainActor
+final class IncreasedContrast: ObservableObject {
+    static let shared = IncreasedContrast()
+
+    /// A test run's stand-in for the Mac's setting, so a picture doesn't
+    /// depend on how the Mac running it is set. `refresh()` after setting it.
+    nonisolated(unsafe) static var testOverride: Bool?
+
+    @Published private(set) var on: Bool
+
+    private init() {
+        on = Self.system
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { IncreasedContrast.shared.refresh() }
+        }
+    }
+
+    private static var system: Bool {
+        testOverride ?? NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    }
+
+    func refresh() {
+        let now = Self.system
+        if now != on { on = now }
+    }
+}
+
+/// The tab in front, with Increase contrast on: a firmer grey and an edge of
+/// ink around it, laid over its usual ground, so it stands clear of the
+/// others (idea 1443: its faint grey all but vanished among them). Nothing
+/// at all with the setting off, so the usual look is untouched.
+struct LiveContrastEdge: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    @ObservedObject private var system = IncreasedContrast.shared
+    let radius: CGFloat
+
+    var body: some View {
+        if contrast == .increased || system.on {
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            shape
+                .fill(Palette.ink.opacity(0.08))
+                .overlay(shape.strokeBorder(Palette.ink.opacity(0.85), lineWidth: 1.5))
+                .allowsHitTesting(false)
+        }
     }
 }
 
@@ -171,6 +228,15 @@ enum Metrics {
     /// this round.
     static let cardGap: CGFloat = 8
     static let cardRadius: CGFloat = 10
+
+    /// The page's outline on its card: round at all four corners, or at the
+    /// bottom two only when the row above the page is inside the card with
+    /// it (Toolbar), the page's top a straight line under the row.
+    static func cardOutline(_ corner: CGFloat, squareTop: Bool = false) -> UnevenRoundedRectangle {
+        let top = squareTop ? 0 : corner
+        return UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: corner,
+                                      bottomTrailingRadius: corner, topTrailingRadius: top, style: .continuous)
+    }
     /// Where the first tab starts. The traffic lights run from 19 to 79 —
     /// measured, not guessed — so this leaves them the same air on their right
     /// that the window gives them on their left.
@@ -193,13 +259,14 @@ enum Metrics {
     /// The three doors' own width, without the air after them.
     static let helmDoors: CGFloat = 3 * 26 + 2 * 4
     /// The same two, for the doors Settings leaves shown (idea 815): all
-    /// three unless some are hidden, nothing when none is.
+    /// three unless some are hidden, nothing when none is, or when they are
+    /// in the row above the page (Toolbar).
     @MainActor static func helm(_ prefs: Preferences) -> CGFloat {
-        let n = CGFloat(prefs.helmDoors)
+        let n = CGFloat(prefs.rowHelmDoors)
         return n == 0 ? 0 : n * 26 + (n - 1) * 2 + 8
     }
     @MainActor static func helmDoors(_ prefs: Preferences) -> CGFloat {
-        let n = CGFloat(prefs.helmDoors)
+        let n = CGFloat(prefs.rowHelmDoors)
         return n == 0 ? 0 : n * 26 + (n - 1) * 4
     }
     /// Tabs are a fixed width rather than the width of their titles, so the
@@ -285,6 +352,43 @@ struct EdgeGrip: View {
     }
 }
 
+/// The arrow over something of the window's that lies on a page: a sheet, a
+/// panel, or the column folded out over the page.
+///
+/// WebKit turns a page's cursor — `cursor: none`, or the I-beam over text —
+/// into an AppKit cursor rect across the web view. SwiftUI surfaces layered
+/// on top add no rect of their own, so when the pointer crosses from the page
+/// onto one, the page's rect still wins, and its cursor stays until a click.
+/// This gives the surface one arrow-sized rect to win with, its NSView
+/// sitting above the page (a sheet is drawn by `.overlay { panels }` on
+/// `ContentView.body`; the column by Fold). It lets clicks through, so the
+/// surface's own fields, links and edge keep their cursors.
+struct CursorGround: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { CursorGroundView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+private final class CursorGroundView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .arrow)
+    }
+
+    // Re-arm the rect each time this view joins a window or changes size, so
+    // AppKit notices it even if the pointer has not moved since the surface
+    // appeared. Without this the arrow only shows after a twitch.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func layout() {
+        super.layout()
+        window?.invalidateCursorRects(for: self)
+    }
+}
+
 /// An edge that resizes: the left-right cursor and hover, kept by AppKit.
 /// SwiftUI's onHover with NSCursor push and pop missed the edge when the
 /// pointer came in fast or from a page, and the page's own cursor then won,
@@ -294,20 +398,39 @@ struct EdgeGrip: View {
 /// The view lets clicks through to the SwiftUI drag under it.
 struct ResizeEdgeCursor: NSViewRepresentable {
     let hover: (Bool) -> Void
+    /// Changes each time the edge is let go: a pull is a drag, and AppKit
+    /// sends no exit for a pointer that leaves while a button is down, so
+    /// the pill stayed lit after a resize until the pointer came back and
+    /// left. At each release the view asks where the pointer really is.
+    var release = 0
 
     func makeNSView(context: Context) -> EdgeCursorView {
         let view = EdgeCursorView()
         view.hover = hover
+        view.released = release
         return view
     }
 
     func updateNSView(_ view: EdgeCursorView, context: Context) {
         view.hover = hover
+        if view.released != release {
+            view.released = release
+            view.resync()
+        }
     }
 
     final class EdgeCursorView: NSView {
         var hover: ((Bool) -> Void)?
-        private var inside = false
+        var released = 0
+        private(set) var inside = false
+
+        /// Whether the pointer is on the edge, from where it really is
+        /// (`pointer`, in the window's own space, is for tests).
+        func resync(pointer: NSPoint? = nil) {
+            guard let window else { return set(false) }
+            let spot = convert(pointer ?? window.mouseLocationOutsideOfEventStream, from: nil)
+            set(bounds.contains(spot))
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -335,18 +458,47 @@ struct ResizeEdgeCursor: NSViewRepresentable {
 
         override func mouseExited(with event: NSEvent) { set(false) }
 
+        /// AppKit sends no exit when the edge moves away from a pointer that
+        /// stays still: the folded column sliding back out of the way took
+        /// the edge with it, the pill stayed lit, and the column came back
+        /// already lit (and, folded, stayed out). While the pointer counts as
+        /// on the edge, the edge asks where it really is a few times a
+        /// second, and again whenever it is hidden or changes window.
+        private var watch: Timer?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if inside { resync() }
+        }
+
+        override func viewDidHide() {
+            super.viewDidHide()
+            set(false)
+        }
+
         private func set(_ on: Bool) {
             guard on != inside else { return }
             inside = on
+            watch?.invalidate()
+            watch = nil
+            if on {
+                let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.resync() }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                watch = timer
+            }
             hover?(on)
         }
+
+        deinit { watch?.invalidate() }
     }
 }
 
 extension View {
     /// The left-right cursor over this view, and whether the pointer is on it.
-    func resizeEdge(hover: @escaping (Bool) -> Void) -> some View {
-        overlay(ResizeEdgeCursor(hover: hover))
+    func resizeEdge(release: Int = 0, hover: @escaping (Bool) -> Void) -> some View {
+        overlay(ResizeEdgeCursor(hover: hover, release: release))
     }
 }
 
@@ -413,7 +565,7 @@ enum Motion {
     /// The switch itself: on for everyone who never touched it (Drice, 25
     /// Nov 2026), as Preferences reads it.
     private static var lightOn: Bool {
-        Store.settings.object(forKey: lightKey) as? Bool ?? true
+        Retired.on(lightKey)
     }
 
     nonisolated static let lightKey = "motion.light"
@@ -619,6 +771,20 @@ private struct PopoverGround: ViewModifier {
     }
 }
 
+/// What a row above the page (Toolbar, BookmarksBar) is drawn on.
+enum RowGround {
+    /// Its own ground, a hairline under it: edge to edge, or with the tabs
+    /// across the top.
+    case own
+    /// The window's ground beside the page's card, and no line of its own:
+    /// the card's edge is the line.
+    case frame
+    /// Inside the page's card, over the page: the card's top (CardHead)
+    /// draws the ground and the edge, and the page's own edge is the line
+    /// under the rows, so the row draws neither.
+    case card
+}
+
 /// The page as a card in the window, with the tabs down the side: round
 /// corners, a hairline edge and a soft shadow under it. The shadow is drawn
 /// by a shape behind the page, never by the page's own layers, which would
@@ -732,6 +898,9 @@ struct CardClip: ViewModifier, Animatable {
     var corner: CGFloat
     let scale: CGFloat
     let on: Bool
+    /// The row above the page inside the card (Toolbar): the page's top
+    /// corners square under it, the card rounding its own above the row.
+    var squareTop = false
 
     var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<AnimatablePair<CGFloat, CGFloat>, CGFloat>> {
         get { .init(.init(card.top, card.leading), .init(.init(card.bottom, card.trailing), corner)) }
@@ -745,7 +914,8 @@ struct CardClip: ViewModifier, Animatable {
     func body(content: Content) -> some View {
         func pixel(_ x: CGFloat) -> CGFloat { scale > 0 ? (x * scale).rounded() / scale : x }
         let across = CGSize(width: pixel(card.leading + card.trailing), height: pixel(card.top + card.bottom))
-        return content.background(Rider(across: on ? across : nil, corner: on ? max(0, corner) : 0))
+        return content.background(Rider(across: on ? across : nil, corner: on ? max(0, corner) : 0,
+                                        squareTop: on && squareTop))
     }
 
     /// The card, measured in the window: the room it leaves across and
@@ -755,6 +925,7 @@ struct CardClip: ViewModifier, Animatable {
     private struct Rider: NSViewRepresentable {
         let across: CGSize?
         let corner: CGFloat
+        let squareTop: Bool
 
         func makeNSView(context: Context) -> NSView { Unseen() }
 
@@ -772,7 +943,7 @@ struct CardClip: ViewModifier, Animatable {
             }
             switch unseen.stage {
             case let panes as PaneStage: panes.clip(card: card, corner: corner)
-            case let one as StageView: one.clip(card: card, corner: corner)
+            case let one as StageView: one.clip(card: card, corner: corner, squareTop: squareTop)
             default: break
             }
         }

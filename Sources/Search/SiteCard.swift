@@ -35,6 +35,10 @@ enum SiteCardPanel {
     /// brought back at launch, the one you are on, or one put down — and
     /// Site Information… did nothing on them (idea 1118).
     private static var squares: [Tab.ID: (frame: CGRect, owner: UUID)] = [:]
+    /// Where each pinned row is, the same way: only a pin's glance hangs
+    /// from one (PinPreview.swift, #1834). Kept apart from the squares, as
+    /// Site Information… on a row opens under its address instead.
+    private static var rows: [Tab.ID: (frame: CGRect, owner: UUID)] = [:]
     /// What the card hangs from under a square: a view of no size to speak
     /// of, never hit, moved onto the square each time.
     private static var mark: NSView?
@@ -42,7 +46,16 @@ enum SiteCardPanel {
     /// The square's place in `window`, made into a view the card can hang
     /// from; nil when the square isn't drawn there.
     static func square(for id: Tab.ID, in window: NSWindow?) -> NSView? {
-        guard let window, let content = window.contentView, let frame = squares[id]?.frame,
+        spot(squares[id]?.frame, in: window)
+    }
+
+    /// A pin's square, or its row: what its glance hangs from.
+    static func pin(for id: Tab.ID, in window: NSWindow?) -> NSView? {
+        square(for: id, in: window) ?? spot(rows[id]?.frame, in: window)
+    }
+
+    private static func spot(_ frame: CGRect?, in window: NSWindow?) -> NSView? {
+        guard let window, let content = window.contentView, let frame,
               frame.width > 0, frame.height > 0 else { return nil }
         let rect = content.isFlipped ? frame
             : CGRect(x: frame.minX, y: content.bounds.height - frame.maxY, width: frame.width, height: frame.height)
@@ -64,25 +77,36 @@ enum SiteCardPanel {
         let id: Tab.ID
         /// Off for a square only drawn, as another space's are.
         var on = true
+        /// A pinned row rather than a square.
+        var row = false
         @State private var me = UUID()
         @State private var frame = CGRect.zero
+
+        private func put(_ id: Tab.ID, _ place: (frame: CGRect, owner: UUID)?) {
+            if row { rows[id] = place } else { squares[id] = place }
+        }
+
+        private func placed(_ id: Tab.ID) -> (frame: CGRect, owner: UUID)? {
+            row ? rows[id] : squares[id]
+        }
+
         func body(content: Content) -> some View {
             content
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { now in
                     frame = now
-                    if on { squares[id] = (now, me) }
+                    if on { put(id, (now, me)) }
                 }
                 .onChange(of: on) { _, on in
-                    if on { squares[id] = (frame, me) } else if squares[id]?.owner == me { squares[id] = nil }
+                    if on { put(id, (frame, me)) } else if placed(id)?.owner == me { put(id, nil) }
                 }
                 // Another tab come into this square (Browser.rowKey).
                 .onChange(of: id) { was, now in
-                    if on, let seen = squares[was], seen.owner == me {
-                        squares[was] = nil
-                        squares[now] = seen
+                    if on, let seen = placed(was), seen.owner == me {
+                        put(was, nil)
+                        put(now, seen)
                     }
                 }
-                .onDisappear { if squares[id]?.owner == me { squares[id] = nil } }
+                .onDisappear { if placed(id)?.owner == me { put(id, nil) } }
         }
     }
 
@@ -194,9 +218,11 @@ enum SiteCardPanel {
     private static var follower: Timer?
     private static func keepUnder(_ browser: Browser) {
         follower?.invalidate()
-        follower = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak browser] _ in
+        follower = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak browser] timer in
             MainActor.assumeIsolated {
-                guard let browser, let panel, let field = field(in: browser), let spot = spot(of: field) else { return }
+                // With the browser or the card gone there is nothing left to follow.
+                guard let browser, panel != nil else { return timer.invalidate() }
+                guard let panel, let field = field(in: browser), let spot = spot(of: field) else { return }
                 let (origin, _) = placement(panel.frame.size, under: spot, on: field.window?.screen)
                 if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
             }
@@ -207,9 +233,12 @@ enum SiteCardPanel {
     /// for a tab too near the bottom of the screen to have the room. Only
     /// ever beside the field: pushed up onto it, the card covered the
     /// address being edited, and what was typed there with it. True when
-    /// it is over the field.
-    private static func placement(_ size: NSSize, under spot: NSRect, on screen: NSScreen?) -> (NSPoint, Bool) {
-        var origin = NSPoint(x: spot.minX - 12, y: spot.minY - 12 - size.height)
+    /// it is over the field. `trailing`: its right edge lined up with the
+    /// spot's instead, for the address bar across the top, as wide as a
+    /// row of tabs, whose Site Settings button is at its right end: the
+    /// card came up under the bar's left end, far from it (#1967).
+    static func placement(_ size: NSSize, under spot: NSRect, on screen: NSScreen?, trailing: Bool = false) -> (NSPoint, Bool) {
+        var origin = NSPoint(x: trailing ? spot.maxX - size.width : spot.minX - 12, y: spot.minY - 12 - size.height)
         var above = false
         if let screen = screen?.visibleFrame {
             origin.x = min(max(origin.x, screen.minX + 8), screen.maxX - size.width - 8)
@@ -224,10 +253,11 @@ enum SiteCardPanel {
     /// From a button of its own, the address bar's (AddressLine.swift): the
     /// card under `line`, or put away if it is up. There is no edit to end
     /// it there, so a click anywhere but the card, or the button again,
-    /// puts it away.
-    static func toggle(for tab: Tab, in browser: Browser, under line: NSView, button: NSView) {
+    /// puts it away. `trailing`: lined up with the line's right end, where
+    /// the button is (#1967).
+    static func toggle(for tab: Tab, in browser: Browser, under line: NSView, button: NSView, trailing: Bool = false) {
         guard !isShown else { return hide() }
-        show(for: tab, in: browser, under: line)
+        show(for: tab, in: browser, under: line, trailing: trailing)
         clicks = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak button] event in
             MainActor.assumeIsolated {
                 // The button's own click toggles it; the card's is the card's.
@@ -240,7 +270,7 @@ enum SiteCardPanel {
     private static var clicks: Any?
 
     /// Under `field`, the tab's address, in `browser`'s window.
-    private static func show(for tab: Tab, in browser: Browser, under field: NSView) {
+    private static func show(for tab: Tab, in browser: Browser, under field: NSView, trailing: Bool = false) {
         guard let window = field.window else { return }
         hide()
         shownTab = tab
@@ -274,16 +304,17 @@ enum SiteCardPanel {
         panel.hasShadow = true
         panel.becomesKeyOnlyIfNeeded = true
         panel.hidesOnDeactivate = true
-        let (origin, above) = placement(size, under: window.convertToScreen(field.convert(field.bounds, to: nil)), on: window.screen)
+        let (origin, above) = placement(size, under: window.convertToScreen(field.convert(field.bounds, to: nil)), on: window.screen, trailing: trailing)
         panel.setFrameOrigin(origin)
         window.addChildWindow(panel, ordered: .above)
         // Its size follows the card, keeping the edge nearest the address
-        // where it is.
+        // where it is, and the right one when it is lined up there.
         host.onResize = { [weak panel] fitted in
             guard let panel, fitted.width > 0, fitted.height > 0,
                   panel.frame.size != fitted else { return }
             var frame = panel.frame
             if !above { frame.origin.y += frame.height - fitted.height }
+            if trailing { frame.origin.x += frame.width - fitted.width }
             frame.size = fitted
             panel.setFrame(frame, display: true)
         }
@@ -406,6 +437,7 @@ struct SiteCard: View {
                 Row(safety.title, submenu: true) { deeper = true }
             }
             Row("Copy Address", keys: ShortcutStore.shared.key(for: "tabs.copyAddress")?.display ?? "") { after { browser.copyAddress() } }
+            Row("Share…", keys: ShortcutStore.shared.key(for: "file.share")?.display ?? "") { after { browser.share(tab, atPointer: true) } }
             Separator()
             Row("Print…", keys: ShortcutStore.shared.key(for: "file.print")?.display ?? "") { after { browser.printPage() } }
             zoom
@@ -623,7 +655,8 @@ struct SiteCard: View {
             .frame(height: MenuMetrics.row)
             .help("Turn off here if the site breaks; the page reloads")
             .onChange(of: on) { _, value in
-                Shield.shared.pause(host, !value)
+                if value { Shield.shared.resumeBlocking(on: host) }
+                else { Shield.shared.pause(host, true) }
                 reload()
             }
         }

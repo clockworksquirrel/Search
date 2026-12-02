@@ -183,6 +183,11 @@ final class ApplePasswords: ObservableObject {
     /// Whether this Mac's helper says it hands out verification codes.
     private var fillsCodes = false
     private let keepAliveEvery: TimeInterval
+    /// How long a start takes before the row says "Connecting…", and how soon
+    /// a helper must be gone to count as stopped as it started. A test over a
+    /// real process on a loaded Mac widens both.
+    private let connectingAfter: TimeInterval
+    private let goneAtOnce: TimeInterval
     private var keepAlive: Task<Void, Never>?
     /// For the log only: when the helper was started, the pairing made, the
     /// Mac last slept and woke, and which command is waiting on an answer.
@@ -205,8 +210,11 @@ final class ApplePasswords: ObservableObject {
 
     init(makeLink: (() throws -> AppleLink)? = nil, prefs: Preferences? = nil,
          keepAliveEvery: TimeInterval = ApplePasswords.keepAliveEvery,
+         connectingAfter: TimeInterval = 0.4, goneAtOnce: TimeInterval = 1,
          entitled: Bool = ApplePasswords.holdsBrowserEntitlement) {
         self.keepAliveEvery = keepAliveEvery
+        self.connectingAfter = connectingAfter
+        self.goneAtOnce = goneAtOnce
         self.entitled = entitled
         self.makeLink = makeLink ?? {
             // A test run never runs Apple's helper: it would put its window
@@ -277,7 +285,7 @@ final class ApplePasswords: ObservableObject {
             // Gone at once, before a word: macOS stopped it as it started
             // (a launch constraint violation, signal 9 after 0s).
             if case ApplePasswordsError.gone? = error as? ApplePasswordsError, !heard,
-               Date().timeIntervalSince(began) < 1, entitled {
+               Date().timeIntervalSince(began) < goneAtOnce, entitled {
                 Self.log.notice("The helper was stopped as it started: its launch constraint doesn't admit Search on this macOS")
                 refused = true
                 fail(Unavailable(errorDescription: "Apple's Passwords helper isn't available to Search on this version of macOS"), stop: true)
@@ -509,7 +517,7 @@ final class ApplePasswords: ObservableObject {
         if state == .starting {
             let mine = startingSince
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 400_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(connectingAfter * 1_000_000_000))
                 guard let self, self.startingSince == mine, self.state == .starting else { return }
                 self.connecting = true
             }
@@ -617,6 +625,25 @@ final class ApplePasswords: ObservableObject {
         }
     }
 
+    /// Whether a verification code kept for `domain` goes to a page on
+    /// `host`: the host itself, or, `wide`, a host under it (udg.edu's code
+    /// on adas.udg.edu), as a passkey's relying party reaches its subdomains
+    /// (Passkeys.fits). Never a sibling host: company.okta.com's code is not
+    /// for evil.okta.com, though both are okta.com's. A code signs you in on
+    /// the spot, so it gets a narrower scope than an account's name does.
+    /// Never above a public suffix, nor for an address; without the suffix
+    /// list, the host alone.
+    nonisolated static func codeBelongs(_ domain: String, to host: String, wide: Bool = true,
+                                        isSuffix: ((String) -> Bool)? = Passkeys.publicSuffix.map { test in { test($0 as CFString) } })
+        -> Bool {
+        let site = bare(Vault.host(of: domain).isEmpty ? domain : Vault.host(of: domain))
+        let page = bare(host)
+        if !site.isEmpty, site == page { return true }
+        let address = page.contains(":") || page.allSatisfy { $0.isNumber || $0 == "." }
+        guard wide, !address, site.contains("."), page.hasSuffix("." + site), let isSuffix else { return false }
+        return !isSuffix(site)
+    }
+
     /// The accounts kept for the host itself first, then the site's others
     /// (admin.example.com's own before admin-qa's).
     nonisolated static func exactFirst(_ logins: [AppleLogin], to host: String, wide: Bool = true,
@@ -624,6 +651,16 @@ final class ApplePasswords: ObservableObject {
         let site = logins.filter { belongs($0.sites, to: host, wide: wide, registrable: registrable) }
         let own = site.filter { belongs($0.sites, to: host, wide: false, registrable: registrable) }
         return own + site.filter { !own.contains($0) }
+    }
+
+    /// The rows the list under the box gets from the helper's answer: the
+    /// site's accounts in exactFirst's order, less a name Search's own list
+    /// already has. Every one of them, however many: the list scrolls
+    /// (#1215), and a cap left the sixth account out of reach (#1525).
+    nonisolated static func offered(_ logins: [AppleLogin], to host: String, wide: Bool = true, besides mine: [Kept],
+                                    registrable: (String) -> String = Vault.registrable) -> [AppleLogin] {
+        exactFirst(logins, to: host, wide: wide, registrable: registrable)
+            .filter { theirs in !mine.contains { $0.user.caseInsensitiveCompare(theirs.user) == .orderedSame } }
     }
 
     nonisolated private static func bare(_ host: String) -> String {

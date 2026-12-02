@@ -300,6 +300,74 @@ final class AgentControlTests: XCTestCase {
         XCTAssertEqual((boxes["boxes"] as? [[Double]])?.count, 5)
     }
 
+    // The outline an agent reads (outline_page, actions that look): a link's
+    // address written short keeps its secrets out as a full one does.
+    func testOutlineLinksKeepSecretsOut() {
+        XCTAssertEqual(AgentControl.scrubbedLinks("[p1.s1.e3] link \"Back\" → /done?name=Ada&pw=hunter2"),
+                       "[p1.s1.e3] link \"Back\" → /done?name=Ada&pw=redacted")
+        XCTAssertEqual(AgentControl.scrubbedLinks("link \"x\" → /cb#access_token=abc&state=1 ↓"),
+                       "link \"x\" → /cb#access_token=redacted&state=1 ↓")
+        // Cut short by the outline: still read, the ellipsis put back.
+        XCTAssertEqual(AgentControl.scrubbedLinks("link \"y\" → /a?token=abcdef…"), "link \"y\" → /a?token=redacted…")
+        XCTAssertEqual(AgentControl.scrubbedLinks("link \"z\" → /plain/path"), "link \"z\" → /plain/path")
+        // A broken address, with a query: its secret never comes back.
+        for odd in ["/a%zz?pw=s3cret", "/a?pw=s3cret[", "//?pw=s3cret"] {
+            XCTAssertFalse(AgentControl.scrubbedLinks("link \"w\" → \(odd)").contains("s3cret"), odd)
+        }
+    }
+
+    func testOutlineKeepsSecretValuesInThePage() async throws {
+        let web = try await page("""
+            <!doctype html><title>secrets</title><h1>Sign in</h1>
+            <label>Name <input id=name value="Ada"></label>
+            <label>Password <input type=password id=pw value="hunter2"></label>
+            <label>Card <input id=cc autocomplete="cc-number" value="4242424242424242"></label>
+            <button>Go</button>
+            """)
+        defer { web.removeFromSuperview() }
+        for mode in ["see", "read", "seek"] {
+            let out = try await run(web, PageScripts.outline(key: "__test", snap: 1, options: ["mode": mode, "want": "a", "mark": "m:"]))
+            let text = out["text"] as? String ?? ""
+            XCTAssertFalse(text.contains("hunter2"), "\(mode): the password left the page")
+            XCTAssertFalse(text.contains("4242424242424242"), "\(mode): the card left the page")
+        }
+        let seen = try await run(web, PageScripts.outline(key: "__test", snap: 1, options: ["mode": "see", "mark": "m:"]))
+        XCTAssertTrue((seen["text"] as? String ?? "").contains("(secret, filled)"), seen["text"] as? String ?? "")
+    }
+
+    // fill: a list's option chosen by its label, and a checkbox's state read
+    // before it is clicked.
+    func testChoosingAnOptionAndReadingAState() async throws {
+        let web = try await page("""
+            <!doctype html><title>choose</title>
+            <label>Country <select id=c><option value=fr>France</option><option value=jp>Japan</option>
+              <option disabled>Mars</option></select></label>
+            <label><input type=checkbox id=t checked> Terms</label>
+            <label><input type=checkbox id=n> News</label>
+            <div role=switch aria-checked=true tabindex=0>Dark</div>
+            <script>document.getElementById('c').onchange = function () { document.title = 'changed ' + this.value; };</script>
+            """)
+        defer { web.removeFromSuperview() }
+        let read = try await run(web, PageScripts.read(key: "__test", snap: 1, most: 50, longest: 100, text: false))
+        let nodes = read["nodes"] as? [[String: Any]] ?? []
+        func at(_ name: String) -> Int { nodes.firstIndex { ($0["name"] as? String ?? "").hasPrefix(name) } ?? -1 }
+        let chose = try await run(web, PageScripts.touch(key: "__test", snap: 1, index: at("Country"), how: "set", text: "japan", replace: true))
+        XCTAssertEqual(chose["verified"] as? Bool, true)
+        XCTAssertEqual(chose["chose"] as? String, "Japan")
+        let title = try await web.evaluateJavaScript("document.title") as? String
+        XCTAssertEqual(title, "changed jp", "the page hears the change")
+        let byValue = try await run(web, PageScripts.touch(key: "__test", snap: 1, index: at("Country"), how: "set", text: "fr", replace: true))
+        XCTAssertEqual(byValue["chose"] as? String, "France")
+        let none = try await run(web, PageScripts.touch(key: "__test", snap: 1, index: at("Country"), how: "set", text: "Atlantis", replace: true))
+        XCTAssertEqual(none["error"] as? String, "no_option")
+        let off = try await run(web, PageScripts.touch(key: "__test", snap: 1, index: at("Country"), how: "set", text: "Mars", replace: true))
+        XCTAssertEqual(off["error"] as? String, "not_editable")
+        for (name, on) in [("Terms", true), ("News", false), ("Dark", true)] {
+            let state = try await run(web, PageScripts.touch(key: "__test", snap: 1, index: at(name), how: "state", text: nil, replace: true))
+            XCTAssertEqual(state["on"] as? Bool, on, name)
+        }
+    }
+
     func testFileFieldsAreLeftToYou() async throws {
         let web = try await page("<!doctype html><input type=file id=f><button>Go</button>")
         defer { web.removeFromSuperview() }
@@ -400,6 +468,54 @@ final class AgentControlTests: XCTestCase {
         XCTAssertTrue(all.contains("ada@example.test"), "the name Search filled is not a secret")
         let boxes = try await run(web, PageScripts.secrets)
         XCTAssertEqual((boxes["boxes"] as? [[Double]])?.count, 6, "the password, the four cells and the later one")
+    }
+
+    // A "show password" that swaps a box for a new one holding its value:
+    // the new one stays secret, whether the first was typed in (the forms
+    // script) or only seen as secret by an agent's read (PageHands). The
+    // forms script watches for swaps only from the first secret on.
+    func testSwappedBoxStaysSecret() async throws {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.userContentController.addUserScript(
+            WKUserScript(source: FormRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world))
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: configuration)
+        PageRoom.shared.made().contentView?.addSubview(web)
+        defer { web.removeFromSuperview() }
+        web.loadHTMLString("""
+            <!doctype html><title>swap</title>
+            <p id=one><label>Code <input id=otp name=otp value="551177"></label></p>
+            <div id=later></div>
+            """, baseURL: URL(string: "https://agent-swap.invalid/"))
+        for _ in 0..<100 where web.isLoading || web.url == nil { try await Task.sleep(nanoseconds: 50_000_000) }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let watching = try await web.evaluateJavaScript("typeof globalThis.__searchWatchSwaps", contentWorld: Web.world) as? String
+        XCTAssertEqual(watching, "function")
+        // An agent's read sees the code box as secret before anything was typed.
+        let first = try await run(web, PageScripts.read(key: "__swap", snap: 1, most: 50, longest: 5000, text: true))
+        XCTAssertFalse(String(describing: first).contains("551177"))
+        _ = try await web.evaluateJavaScript("""
+            // The new box's own name says nothing secret.
+            var n = 0;
+            function swap(id, value) {
+              var old = document.getElementById(id), box = document.createElement('input');
+              box.id = 'shown' + (++n); box.value = value; old.replaceWith(box);
+            }
+            swap('otp', '551177');
+            // A password box comes only now: the code's swap above was
+            // watched because the agent's read found the code secret.
+            document.getElementById('later').innerHTML = '<label>Secret <input id=pass type=password></label>';
+            var pass = document.getElementById('pass'); pass.focus(); pass.value = 'typed-pw-9';
+            pass.dispatchEvent(new Event('input', { bubbles: true }));
+            swap('pass', 'typed-pw-9');
+            true;
+            """)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let read = try await run(web, PageScripts.read(key: "__swap", snap: 2, most: 50, longest: 5000, text: true))
+        let all = String(data: try JSONSerialization.data(withJSONObject: read), encoding: .utf8) ?? ""
+        for secret in ["551177", "typed-pw-9"] {
+            XCTAssertFalse(all.contains(secret), "\(secret) left the page after its box was swapped")
+        }
     }
 
     // M2: whatever can't be read is blacked out of a picture.
@@ -515,4 +631,22 @@ final class AgentControlTests: XCTestCase {
         XCTAssertNil(AgentRules.key("ctrl+y"))
     }
 
+
+    /// A selector can only say where something is: never a yes or no on what
+    /// a field holds, where a link goes or what state something is in.
+    func testSelectorsThatAnswerNothingSecret() {
+        for good in ["#delivery strong", "#code", ".result > a", "form#checkout input[name=email]",
+                     "ul li:nth-child(2n+1)", "li:first-child", "tr:nth-of-type(odd) td", "button:not(.ghost)",
+                     "[data-testid=\"submit\"]", "input[type=password]", "[aria-label='Close' i]", "a ~ b, c + d, *"] {
+            XCTAssertTrue(AgentRules.selector(good), good)
+        }
+        for bad in ["body:has(input[type=password][value^=\"hun\"])", "[id*=\"a\"]", "[name~=x]", "[aria-label*=x]", "html:has(input[name=csrf][value^=\"C\"])",
+                    "input[value^=a]", "a[href*=\"token=abc\"]", "img[src*=x]", "form[action*=x]", "meta[content]",
+                    "input:autofill", "input:placeholder-shown", "input:invalid", "input:checked", ":is(a)", ":where(a)",
+                    "a:visited", "p::first-line", "li:nth-child(2 of .x)", "input[na\\6d e=pw]", "#a\\:b",
+                    "input[type=text]:not(:placeholder-shown)", "a[href]", "x[name=\"a]\"]", "=a", "", "a\"b",
+                    String(repeating: "a", count: 301), "li:nth-child", "a:not"] {
+            XCTAssertFalse(AgentRules.selector(bad), bad)
+        }
+    }
 }

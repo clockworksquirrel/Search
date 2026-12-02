@@ -58,7 +58,18 @@ final class Profiles: ObservableObject {
     private nonisolated static var file: URL { Store.file("profiles.json") }
 
     nonisolated static func read() -> [Profile] {
-        let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Profile].self, from: $0) } ?? []
+        var saved: [Profile] = []
+        if let data = try? Data(contentsOf: file) {
+            if let list = try? JSONDecoder().decode([Profile].self, from: data) {
+                saved = list
+            } else {
+                // Read as none, every other profile and its spaces were out
+                // of reach (idea 1458): set aside, the newest copy that
+                // reads brought back.
+                let kept = Store.recover(file) { (try? JSONDecoder().decode([Profile].self, from: $0)) != nil }
+                saved = kept.flatMap { try? JSONDecoder().decode([Profile].self, from: $0) } ?? []
+            }
+        }
         let personal = saved.first(where: \.isPersonal).map { Profile(id: Profile.personalID, name: $0.name, home: $0.home) } ?? .personal
         let others = saved.filter { !$0.isPersonal }
         // Where Personal stands in the file is where it was moved to; a file
@@ -78,7 +89,8 @@ final class Profiles: ObservableObject {
         }
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         try? FileManager.default.createDirectory(at: Profiles.file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: Profiles.file, options: .atomic)
+        Backups.before(replacing: Profiles.file, with: data.count)
+        if (try? data.write(to: Profiles.file, options: .atomic)) != nil { Backups.wrote(Profiles.file, data) }
     }
 
     // MARK: - what each holds
@@ -188,12 +200,14 @@ final class Profiles: ObservableObject {
         let gone = all.filter { $0.profileID == id }
         Spaces.write(all.filter { $0.profileID != id })
         for space in gone {
-            Session.erase(space: space.id)
+            Session.erase(space: space.id, .forGood)
             Pins.forget(space.id)
             // A space with sign-ins of its own has a store of its own.
             if space.sharesSignIns != true { Spaces.erase(space.id) }
         }
         Pins.forgetShared(of: id)
+        // Their tabs and pins as Backups kept them go too.
+        Backups.forget(spaces: gone.map(\.id))
         Spaces.eraseStore(Profiles.stores.removeValue(forKey: id), id: id)
         Profiles.histories.removeValue(forKey: id)?.retire()
         Profiles.bookmarkLists.removeValue(forKey: id)?.retire()
@@ -238,10 +252,10 @@ extension Browsers {
     /// the one in front instead (see OneWindow.swift).
     @discardableResult
     static func open(profile id: UUID) -> Browser {
-        if OneWindow.on, let here = front, here.isOpen, !here.isPopup, here.profileID != id {
+        if OneWindow.on, let here = front, here.isOpen, here.regularWindow, here.profileID != id {
             return join(profile: id, from: here)
         }
-        if let open = all.last(where: { $0.profileID == id && ($0.isOpen || $0.tucked) && !$0.isPopup }) {
+        if let open = all.last(where: { $0.profileID == id && ($0.isOpen || $0.tucked) && $0.regularWindow }) {
             show(open)
             return open
         }

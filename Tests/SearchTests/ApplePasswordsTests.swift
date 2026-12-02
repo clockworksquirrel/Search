@@ -199,6 +199,10 @@ final class ApplePasswordsTests: XCTestCase {
         let numbered = try AppleMessages.readLoginNames(["STATUS": 0, "Entry_1": ["USR": "b", "sites": []],
                                                          "Entry_0": ["USR": "a", "sites": []]])
         XCTAssertEqual(numbered.map(\.user), ["a", "b"])
+        // Counted as numbers: Entry_10 comes after Entry_9, not after Entry_1.
+        var eleven: [String: Any] = ["STATUS": 0]
+        for n in 0...10 { eleven["Entry_\(n)"] = ["USR": "u\(n)", "sites": []] }
+        XCTAssertEqual(try AppleMessages.readLoginNames(eleven).map(\.user), (0...10).map { "u\($0)" })
         XCTAssertEqual(try AppleMessages.readLoginNames(["STATUS": 3]), [])
         XCTAssertThrowsError(try AppleMessages.readLoginNames(["STATUS": 9])) {
             XCTAssertEqual($0 as? ApplePasswordsError, .status(9))
@@ -282,6 +286,31 @@ final class ApplePasswordsTests: XCTestCase {
         XCTAssertNil(ApplePasswords.offers(on: nil, privateTab: false))
     }
 
+    func testCodesGoToTheirHostAndTheHostsUnderIt() {
+        let suffixes: Set<String> = ["com", "edu", "co.uk", "uk", "github.io", "io", "test"]
+        func code(_ domain: String, _ host: String, wide: Bool = true) -> Bool {
+            ApplePasswords.codeBelongs(domain, to: host, wide: wide, isSuffix: { suffixes.contains($0) })
+        }
+        // Idea 1346: the entry is udg.edu's, the SSO is on adas.udg.edu.
+        XCTAssertTrue(code("udg.edu", "adas.udg.edu"))
+        XCTAssertFalse(code("udg.edu", "adas.udg.edu", wide: false), "a guess: this host's codes alone")
+        XCTAssertTrue(code("udg.edu", "udg.edu", wide: false))
+        XCTAssertTrue(code("www.example.com", "example.com", wide: false))
+        XCTAssertTrue(code("https://example.com/login", "sso.example.com"))
+        // Never a sibling, nor above the page, nor across a public suffix.
+        XCTAssertFalse(code("company.okta.com", "evil.okta.com"))
+        XCTAssertFalse(code("accounts.example.com", "example.com"))
+        XCTAssertFalse(code("alice.github.io", "mallory.github.io"))
+        XCTAssertFalse(code("github.io", "mallory.github.io"))
+        XCTAssertFalse(code("co.uk", "bbc.co.uk"))
+        XCTAssertFalse(code("example.com", "evil-example.com"))
+        XCTAssertFalse(code("example.com", "example.com.evil.test"))
+        XCTAssertFalse(code("0.1", "10.0.0.1"))
+        XCTAssertFalse(code("", "example.com"))
+        // No suffix list to check against: the host alone.
+        XCTAssertFalse(ApplePasswords.codeBelongs("udg.edu", to: "adas.udg.edu", isSuffix: nil))
+    }
+
     func testAccountsMatchTheSiteAsSearchsOwnDo() {
         let registrable: (String) -> String = { host in
             let parts = host.split(separator: ".")
@@ -312,6 +341,19 @@ final class ApplePasswordsTests: XCTestCase {
         XCTAssertEqual(ordered("admin-qa.example.com"), [qa, root, prod])
         XCTAssertEqual(ordered("accounts.example.com"), [qa, root, prod], "none of its own: the site's, as they came")
         XCTAssertEqual(ordered("admin.example.com", wide: false), [prod])
+    }
+
+    func testEveryAccountForTheSiteIsOffered() {
+        // #1525: the list under the box stopped at five, so a sixth account
+        // kept in the Passwords app could never be picked.
+        let registrable: (String) -> String = { $0.split(separator: ".").suffix(2).joined(separator: ".") }
+        let many = (1...8).map { AppleLogin(user: "user\($0)@example.com", sites: ["example.com"]) }
+        let elsewhere = AppleLogin(user: "other@example.net", sites: ["example.net"])
+        let mine = [Kept(host: "example.com", user: "USER3@example.com")]
+        let offered = ApplePasswords.offered(many + [elsewhere], to: "accounts.example.com", besides: mine,
+                                             registrable: registrable)
+        XCTAssertEqual(offered, many.filter { $0.user != "user3@example.com" },
+                       "all of the site's, less the one Search's own list already has")
     }
 
     func testFillIsRecognisedWithoutKeepingThePassword() {

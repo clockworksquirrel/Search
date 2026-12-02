@@ -65,6 +65,9 @@ final class FetchEntry: ObservableObject, Identifiable {
     /// History cleared while it was under way. `request` stays, for Resume
     /// and Retry, but its address is no longer offered or kept.
     @Published var addressForgotten = false
+    /// When it was asked for: a partial Clear History forgets the
+    /// addresses of the ones asked for in its range only.
+    let began = Date()
     /// For Copy Address on the row.
     var address: String? { addressForgotten ? nil : Keep.address(of: request?.url) }
     /// The page's own view while it is there; the row never keeps it, nor
@@ -380,6 +383,10 @@ final class Fetches: ObservableObject {
 
     private var running: [ObjectIdentifier: Running] = [:]
     private var leaving: DispatchWorkItem?
+
+    /// How many downloads are actively transferring right now, private ones
+    /// included, so Quit can warn before stopping them (#1528, idea 1154).
+    var activeCount: Int { running.count }
 
     /// A download has begun. Private downloads are tracked for cleanup and
     /// aggregate progress, but never become entries in the shared panel.

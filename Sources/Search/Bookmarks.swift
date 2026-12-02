@@ -74,15 +74,29 @@ final class Bookmarks {
     /// Its profile deleted: nothing more is written.
     private var retired = false
 
+    /// The folders open in the column's bookmarks (Show the bookmarks bar
+    /// in the sidebar), kept between launches, each profile its own.
+    private(set) var sideOpen: Set<Bookmark.ID> = []
+    private var sideOpenKey: String { "bookmarks.sideOpen." + fileName }
+
     init(file: String = "bookmarks.json") {
         fileName = file
         load()
+        sideOpen = Set((Store.settings.stringArray(forKey: sideOpenKey) ?? []).compactMap(UUID.init(uuidString:)))
+    }
+
+    /// A folder in the column folded open, or folded away again.
+    func toggleSideOpen(_ id: Bookmark.ID) {
+        if sideOpen.contains(id) { sideOpen.remove(id) } else { sideOpen.insert(id) }
+        Store.settings.set(sideOpen.map(\.uuidString).sorted(), forKey: sideOpenKey)
     }
 
     /// Its profile deleted: its file removed, and nothing written again.
     func retire() {
         retired = true
         Disk.remove(file)
+        Backups.forgetBookmarks(of: fileName)
+        Store.settings.removeObject(forKey: sideOpenKey)
     }
 
     var isEmpty: Bool { roots.isEmpty }
@@ -474,6 +488,22 @@ final class Bookmarks {
         }
     }
 
+    /// A file's bookmarks in place of every one here: Replace Bookmarks…
+    /// in Bring Things Over, the way back of exporting them, tidying the
+    /// file with some other tool and bringing it home. Nothing merges, so
+    /// what the tidying took out stays out. Returns how many pages came in.
+    @discardableResult
+    func replace(with nodes: [Bookmark], from name: String) -> Int {
+        // What goes, kept first in Backups (the last five), as it was.
+        if !roots.isEmpty, let data = try? JSONEncoder().encode(roots) {
+            Backups.keepBookmarks(data, list: fileName)
+        }
+        roots = nodes
+        Store.settings.set(name, forKey: Bookmarks.topKey)
+        save()
+        return Bookmarks.count(nodes)
+    }
+
     /// Takes back out what an import added: every bookmark among `ids`
     /// wherever it now sits, then every folder among them left empty. A
     /// folder of theirs that you have put something of your own in stays,
@@ -759,6 +789,10 @@ struct BookmarkOutline: View {
     @Binding var expanded: Set<Bookmark.ID>
     /// A row to wash for a moment, after a search showed where it is.
     var shown: Bookmark.ID? = nil
+    /// The window it opens bookmarks in: with one, a right-click offers what
+    /// it offers on the bookmarks bar (BookmarkActions), in the list under
+    /// the bookmark button and in the manager alike (#1802).
+    var browser: Browser? = nil
     let open: (URL) -> Void
     let openInNewTab: (URL) -> Void
 
@@ -851,7 +885,8 @@ struct BookmarkOutline: View {
             newFolder: node.isFolder ? {
                 bookmarks.askNewFolder(in: node.id) { _ in expanded.insert(node.id) }
             } : nil,
-            remove: { bookmarks.askRemove(node) }
+            remove: { bookmarks.askRemove(node) },
+            actions: browser.map { BookmarkActions(browser: $0, bookmarks: bookmarks, node: node) }
         )
         .id(node.id)
         .overlay {
@@ -1041,6 +1076,9 @@ struct BookmarkOutline: View {
         /// A folder in this one: only on a folder.
         let newFolder: (() -> Void)?
         let remove: () -> Void
+        /// The bookmarks bar's right-click menu, when the outline has a
+        /// window to open in (#1802); the short one below otherwise.
+        let actions: BookmarkActions?
 
         @State private var hovering = false
 
@@ -1091,33 +1129,43 @@ struct BookmarkOutline: View {
             .onTapGesture { open?() ?? toggle?() }
             .onHover { hovering = $0 }
             .contextMenu {
-                if let open {
-                    Button("Open", action: open)
-                    Divider()
+                if let actions {
+                    actions
+                } else {
+                    shortMenu
                 }
-                Button("Rename…", action: rename)
-                if let newFolder {
-                    Button("New Folder Inside…", action: newFolder)
-                }
-                Menu("Move to") {
-                    Button("Top Level", action: { moveTo(nil) })
-                    let targets = moveTargets()
-                    if !targets.isEmpty {
-                        Divider()
-                        ForEach(targets, id: \.node.id) { target in
-                            Button(String(repeating: "   ", count: target.depth) + target.node.title) {
-                                moveTo(target.node.id)
-                            }
-                        }
-                    }
-                }
-                Divider()
-                Button("Remove", role: .destructive, action: remove)
             }
             .animation(Motion.quick, value: hovering)
             .animation(Motion.quick, value: dragging)
             .animation(Motion.quick, value: aim)
             .animation(Motion.settle, value: shown)
+        }
+
+        /// Without a window to open in (the bench's outlines).
+        @ViewBuilder
+        private var shortMenu: some View {
+            if let open {
+                Button("Open", action: open)
+                Divider()
+            }
+            Button("Rename…", action: rename)
+            if let newFolder {
+                Button("New Folder Inside…", action: newFolder)
+            }
+            Menu("Move to") {
+                Button("Top Level", action: { moveTo(nil) })
+                let targets = moveTargets()
+                if !targets.isEmpty {
+                    Divider()
+                    ForEach(targets, id: \.node.id) { target in
+                        Button(String(repeating: "   ", count: target.depth) + target.node.title) {
+                            moveTo(target.node.id)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("Remove", role: .destructive, action: remove)
         }
 
         private var wash: Color {
@@ -1152,7 +1200,11 @@ struct BookmarkDoor: View {
     }
 
     fileprivate static func door(_ browser: Browser, kept: Bool) -> some View {
-        Door(icon: kept ? "bookmark.fill" : "bookmark", help: "Bookmarks") { browser.toggleBookmarks() }
+        Door(icon: kept ? "bookmark.fill" : "bookmark",
+             help: "Bookmarks",
+             alternate: { browser.openBookmarksTab() }) {
+            browser.toggleBookmarks()
+        }
     }
 
     /// Watches the tab for where it goes and the bookmarks for what is
@@ -1327,7 +1379,7 @@ struct BookmarksDropdown: View {
                     .padding(14)
             } else {
                 ScrollView {
-                    BookmarkOutline(bookmarks: bookmarks, expanded: $expanded) { url in
+                    BookmarkOutline(bookmarks: bookmarks, expanded: $expanded, browser: browser) { url in
                         browser.pickBookmark(url)
                     } openInNewTab: { url in
                         browser.pickBookmark(url, inNewTab: true)
@@ -1444,7 +1496,7 @@ struct BookmarksPanel: View {
                     ScrollViewReader { scroller in
                         ScrollView {
                             Card {
-                                BookmarkOutline(bookmarks: bookmarks, expanded: $expanded, shown: shown) { url in
+                                BookmarkOutline(bookmarks: bookmarks, expanded: $expanded, shown: shown, browser: browser) { url in
                                     browser.pickBookmark(url)
                                 } openInNewTab: { url in
                                     browser.pickBookmark(url, inNewTab: true)
@@ -1774,6 +1826,7 @@ final class BookmarkMenu: NSObject, NSMenuDelegate {
             } else {
                 return nil
             }
+            item.showImageAlways()
             item.tag = Self.mark
             return item
         }

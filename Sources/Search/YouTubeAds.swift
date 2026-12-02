@@ -31,8 +31,9 @@ import WebKit
 //
 // What the page-world script can reach, for Security: only the page's own
 // JSON.parse, Response.prototype.json, fetch, XMLHttpRequest's open and
-// send, navigator.sendBeacon and two window properties
-// (ytInitialPlayerResponse, ytInitialData), all of which the page itself can
+// send, navigator.sendBeacon, three window properties
+// (ytInitialPlayerResponse, ytInitialData, and ytcfg, whose set() it wraps
+// to turn one experiment flag off), all of which the page itself can
 // already rewrite, and the player's own loadVideoById, which the page calls
 // itself whenever a video is opened. It carries no handler, no message, no
 // Search name or global, sends nothing anywhere (the requests it answers are
@@ -43,9 +44,12 @@ import WebKit
 //
 // A second script, in Search's own world (pages can't see it), is the
 // fallback when an ad plays all the same: while YouTube's player says
-// `ad-showing`, the video is muted and played at 16×, and its sound and speed
-// are put back the moment the ad is over. It never seeks: an ad stitched into
-// the video itself would make a jump to "the end" the end of the video.
+// `ad-showing`, the video is muted, and its sound is put back the moment the
+// ad is over. It no longer speeds the ad up: the player times each pre-roll
+// and calls one that plays in under 40% of its length a blocker (the n.k_
+// check in base.js), which at 16× it always was. It never seeks either: an
+// ad stitched into the video itself would make a jump to "the end" the end
+// of the video.
 //
 // YouTube also tests, on every watch page, whether a blocker is there: did
 // static.doubleclick.net's ad_status.js run (it sets google_ad_status), did
@@ -144,14 +148,23 @@ enum YouTubeAds {
               enumerable: true, configurable: true
             });
           }
+          // The video an answer is for, if it says; never a live one, whose
+          // start a reload would move.
+          function videoOf(o) {
+            var d = plain(o) && o.videoDetails;
+            if (!plain(d) || d.isLive === true || d.isLiveContent === true) return null;
+            return typeof d.videoId === 'string' ? d.videoId : null;
+          }
           function one(o) {
             if (!plain(o)) return;
-            strip(o);
+            var cut = strip(o), id = videoOf(o);
             if (youtubes(o)) hold(o);
             if (apply(owns, o, ['playerResponse']) && plain(o.playerResponse)) {
-              strip(o.playerResponse);
+              if (strip(o.playerResponse)) cut = true;
+              id = id || videoOf(o.playerResponse);
               if (youtubes(o.playerResponse)) hold(o.playerResponse);
             }
+            if (cut && id) later(id);
           }
           // Whatever happens in here, the page gets back what it asked for.
           function prune(value) {
@@ -231,6 +244,53 @@ enum YouTubeAds {
               } }).sendBeacon;
             }
           } catch (e) {}
+          // YouTube's player can be told, by an experiment flag, to count
+          // a pre-roll the server streams (SABR) as a blocker when the
+          // player's data has no pre-roll in its schedule — which is what
+          // taking the schedule out above leaves (b485e332 base.js: the
+          // m.p_ check under html5_enable_t1_enf_on_sabr). The flag is
+          // turned off where YouTube's own config holds it, so the player
+          // skips that check rather than failing it. Nothing else in the
+          // config is touched.
+          var sabr = 'html5_enable_t1_enf_on_sabr';
+          function quiet(d) {
+            try {
+              var configs = plain(d) && d.WEB_PLAYER_CONTEXT_CONFIGS;
+              if (plain(configs)) {
+                for (var k in configs) {
+                  var c = configs[k];
+                  if (plain(c) && typeof c.serializedExperimentFlags === 'string' && c.serializedExperimentFlags.indexOf(sabr + '=true') >= 0)
+                    c.serializedExperimentFlags = c.serializedExperimentFlags.split(sabr + '=true').join(sabr + '=false');
+                }
+              }
+              var flags = plain(d) && d.EXPERIMENT_FLAGS;
+              if (plain(flags) && flags[sabr] === true) flags[sabr] = false;
+            } catch (e) {}
+          }
+          // The page's `var ytcfg = {d, get, set}` goes through this setter;
+          // its set() is wrapped so each value set is looked at once set.
+          try {
+            if (!apply(owns, window, ['ytcfg'])) {
+              var cfg;
+              define(window, 'ytcfg', {
+                get: function () { return cfg; },
+                set: function (value) {
+                  cfg = value;
+                  try {
+                    if (plain(value) && typeof value.set === 'function' && typeof value.d === 'function') {
+                      var set = value.set, d = value.d;
+                      value.set = ({ set() {
+                        var result = apply(set, this, arguments);
+                        try { quiet(apply(d, value, [])); } catch (e) {}
+                        return result;
+                      } }).set;
+                    }
+                  } catch (e) {}
+                },
+                enumerable: true, configurable: true
+              });
+            }
+          } catch (e) {}
           // The first page's data is a script's `var ytInitial… = {…}`: a
           // setter already there is what that assignment goes through.
           var cutFirst = false;
@@ -250,8 +310,11 @@ enum YouTubeAds {
               });
             } catch (e) {}
           });
-          // The first video, held at 0:00 for its missing pre-roll, started
-          // again by the player itself: once, and only that video.
+          // A watch page's video, held at 0:00 for its missing pre-roll,
+          // started again by the player itself: once per video, and not
+          // again for a minute (when, and which video, it last was).
+          var kicked = Object.create(null), watching = Object.create(null);
+          function kickedLately(id) { return kicked[id] && Date.now() - kicked[id] < 60000; }
           function seconds(t) {
             if (!t) return 0;
             if (/^\\d+$/.test(t)) return +t;
@@ -267,12 +330,13 @@ enum YouTubeAds {
                 var at = seconds(query.get('t') || query.get('start')), href = location.href;
                 var until = Date.now() + 10000;
                 (function look() {
-                  if (location.href !== href || Date.now() > until) return;
+                  if (location.href !== href || Date.now() > until || kickedLately(id)) return;
                   var player = document.getElementById('movie_player');
                   if (player && typeof player.loadVideoById === 'function') {
                     // Already playing: nothing held.
                     var video = player.querySelector('video');
                     if (video && !video.paused && video.currentTime > 0) return;
+                    kicked[id] = Date.now();
                     try { player.loadVideoById(id, at); } catch (e) {}
                     return;
                   }
@@ -281,12 +345,59 @@ enum YouTubeAds {
               } catch (e) {}
             }, { once: true });
           } catch (e) {}
+          // The videos opened inside the page after the first: a video
+          // clicked in the results, beside a video or on the home page. The
+          // player asks /youtubei/v1/player for it, and its pre-roll taken
+          // out of that answer, the stream still holds the video for the
+          // ad's length, 5 seconds to well past 20, black with a spinner
+          // (idea 1487). Once the page is that video's watch page and the
+          // player has it, a video still not playing is started again the
+          // same way. Within 15 seconds of the answer, and a video started
+          // again isn't for a minute: the player's own second answer for it
+          // is left alone.
+          function later(id) {
+            if (kickedLately(id) || watching[id]) return;
+            // Shorts and the next video fetched ahead never get a watch page.
+            if (location.pathname.indexOf('/shorts') === 0) return;
+            if (Object.keys(watching).length >= 3) return;
+            watching[id] = true;
+            var until = Date.now() + 15000, since = 0;
+            (function look() {
+              try {
+                if (kickedLately(id) || Date.now() > until) { delete watching[id]; return; }
+                var query = new URLSearchParams(location.search);
+                var player = document.getElementById('movie_player');
+                var data = player && typeof player.getVideoData === 'function' ? player.getVideoData() : null;
+                if (location.pathname === '/watch' && query.get('v') === id && data && data.video_id === id
+                    && typeof player.loadVideoById === 'function') {
+                  if (query.get('list') || location.hostname.indexOf('music.') === 0) { delete watching[id]; return; }
+                  var video = player.querySelector('video');
+                  // Playing this video: nothing held.
+                  if (video && !video.paused && video.readyState >= 2 && video.currentTime > 0) { delete watching[id]; return; }
+                  // A video starts within a second of the player having it;
+                  // one held stays black for 5 or more. Only one still not
+                  // playing a second after the player has it is started again, at
+                  // the page's own t if it has one, else where YouTube
+                  // would start it.
+                  if (!since) since = Date.now();
+                  if (Date.now() - since >= 1000) {
+                    delete watching[id];
+                    kicked[id] = Date.now();
+                    var t = query.get('t') || query.get('start');
+                    if (t) player.loadVideoById(id, seconds(t)); else player.loadVideoById({ videoId: id });
+                    return;
+                  }
+                }
+              } catch (e) {}
+              setTimeout(look, 100);
+            })();
+          }
         })();
         """
     }
 
-    /// In Search's world: an ad that plays all the same goes by muted and
-    /// fast, and the video comes back as it was.
+    /// In Search's world: an ad that plays all the same goes by muted, at
+    /// its own speed, and the video's sound comes back as it was.
     static func skipper(hosts: [String]) -> String {
         """
         (function () {
@@ -302,14 +413,11 @@ enum YouTubeAds {
             try {
               if (ad) {
                 if (!was) {
-                  was = { muted: video.muted, rate: video.playbackRate };
-                  held.set(video, was);
+                  held.set(video, { muted: video.muted });
                   video.muted = true;
                 }
-                if (video.playbackRate !== 16) video.playbackRate = 16;
               } else if (was) {
                 held.delete(video);
-                video.playbackRate = was.rate;
                 video.muted = was.muted;
               }
             } catch (e) {}
@@ -334,6 +442,38 @@ enum YouTubeAds {
     /// the ad reports among `paths` and the qoe rule below. Only what Shield
     /// blocks anyway; the video's own reports go out as before.
     static let standInPattern = #"/^https?:\/\/(?:googleads\.g\.doubleclick\.net\/pagead\/id|(?:[^\/]+\.)?youtube\.com(?:\/api\/stats\/ads|\/pagead\/|\/ptracking|\/api\/stats\/qoe\?.*adformat=))/"#
+
+    /// The ads YouTube puts in its own pages rather than in the player:
+    /// the home grid's sponsored tiles, the masthead banner, the promoted
+    /// cards in search results and beside a video (#1460). Each is a
+    /// custom element YouTube only uses for an ad, matched by name, so a
+    /// regular video tile never is. A sponsored tile is a normal grid cell
+    /// (ytd-rich-item-renderer) holding an ad slot: the cell is hidden with
+    /// it, so the grid closes up instead of keeping an empty hole. A
+    /// section is hidden only for the banner it holds as its own content.
+    /// The same names EasyList and uBlock Origin hide on youtube.com.
+    static let tiles = [
+        "ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer)",
+        "ytd-rich-item-renderer:has(ytd-ad-slot-renderer)",
+        "ytd-rich-section-renderer:has(> #content > ytd-statement-banner-renderer)",
+        "ytd-ad-slot-renderer", "ytd-in-feed-ad-layout-renderer", "ytd-display-ad-renderer",
+        "ytd-promoted-sparkles-web-renderer", "ytd-promoted-video-renderer",
+        "ytd-compact-promoted-video-renderer", "ytd-search-pyv-renderer",
+        "ytd-banner-promo-renderer", "ytd-statement-banner-renderer",
+        "ytd-video-masthead-ad-v3-renderer", "#masthead-ad",
+        "ytd-companion-slot-renderer", "ytd-action-companion-ad-renderer",
+        "ytd-player-legacy-desktop-watch-ads-renderer",
+        // m.youtube.com's names for the same.
+        "ytm-rich-item-renderer:has(> ad-slot-renderer)", "ad-slot-renderer",
+        "ytm-promoted-sparkles-web-renderer", "ytm-companion-ad-renderer",
+    ]
+
+    /// Where the tiles are hidden: YouTube's sites, and in test runs the
+    /// local stand-ins (`test.youtubeHosts`).
+    static var sites: [String] {
+        let extra = Store.testing ? (Store.settings.stringArray(forKey: "test.youtubeHosts") ?? []) : []
+        return ["*youtube.com"] + extra.map { "*" + $0 }
+    }
 
     static func filter(path: String) -> String {
         "^https?://([^/]+\\.)?youtube\\.com" + path.replacingOccurrences(of: ".", with: "\\.")
@@ -363,6 +503,108 @@ enum YouTubeAds {
             "trigger": ["url-filter": "^https?://static\\.doubleclick\\.net/instream/ad_status\\.js", "if-domain": youtube],
             "action": ["type": "ignore-previous-rules"],
         ])
+        // The sponsored tiles and banners in YouTube's own pages.
+        rules.append([
+            "trigger": ["url-filter": ".*", "if-domain": sites],
+            "action": ["type": "css-display-none", "selector": tiles.joined(separator: ", ")],
+        ])
         return rules
+    }
+}
+
+// YouTube's settings menu (quality, speed, subtitles) scrolled to its end
+// handed the rest of the wheel to the page, which scrolled away under the
+// player (idea 1492). That is the web's scroll chaining, the same in plain
+// WebKit, Safari and Chrome: YouTube's scrolling panel (.ytp-panel,
+// overflow-y: auto) doesn't say overscroll-behavior: contain. Search says it
+// for that panel alone, on YouTube's own hosts, Shield on or off: the menu
+// scrolls as it did and stops at its end. Nothing else on the page changes —
+// overscroll-behavior on html or body is what once stopped wheel scrolling
+// in WebKit (see Swipe.calm), and this is on neither. Put as Hide Elements'
+// sheets are, adopted by the document, so YouTube's style-src can't refuse it.
+enum YouTubeMenus {
+    static let css = ".ytp-settings-menu .ytp-panel, .ytp-settings-menu .ytp-panel-menu { overscroll-behavior: contain; }"
+
+    @MainActor static var script: String {
+        """
+        (function () {
+          if (\(YouTubeAds.hostList(YouTubeAds.hostsThisRun)).indexOf(location.hostname) < 0) return;
+          \(Veiling.sheets)
+          window.__officeSheet('office-youtube-menus', '\(css)');
+        })();
+        """
+    }
+}
+
+// YouTube's Shorts menu shows the watch-page Ambient mode choice, but the
+// Shorts player reads its own flags in PREF and can default to on. Seed those
+// flags from an explicit watch-page choice until Shorts has a choice of its own.
+// Written in the cookie store, not by the page: WebKit caps a cookie set from
+// script at 7 days, and PREF holds every other logged-out YouTube setting too.
+final class YouTubeAmbient: NSObject, WKScriptMessageHandler {
+    static let name = "searchYouTubeAmbient"
+    static let shared = YouTubeAmbient()
+
+    /// Tells Search the PREF values the page sees, on load and on each navigation.
+    @MainActor static var script: String {
+        """
+        (function () {
+          const host = location.hostname;
+          if (\(YouTubeAds.hostList(YouTubeAds.hostsThisRun)).indexOf(host) < 0) return;
+          if (host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com')) return;
+
+          function syncChoice() {
+            const prefs = [...document.cookie.matchAll(/(?:^|;\\s*)PREF=([^;]*)/g)].map(match => match[1]);
+            if (prefs.length) window.webkit.messageHandlers.\(name).postMessage(prefs);
+          }
+
+          syncChoice();
+          document.addEventListener('yt-navigate-start', syncChoice, true);
+        })();
+        """
+    }
+
+    /// PREF's value with the Shorts flags seeded from the watch-page choice,
+    /// or nil when there is no watch-page choice or Shorts has one already.
+    static func withShortsChoice(_ pref: String) -> String? {
+        var keys = pref.components(separatedBy: "&")
+        guard let index = keys.firstIndex(where: { $0.hasPrefix("f7=") }) else { return nil }
+        let hex = keys[index].dropFirst(3)
+        guard hex.allSatisfy(\.isHexDigit), let flags = UInt32(hex, radix: 16) else { return nil }
+        let watchOn: UInt32 = 0x10, watchChosen: UInt32 = 0x40
+        let shortsOn: UInt32 = 0x8000, shortsChosen: UInt32 = 0x10000
+        guard flags & watchChosen != 0, flags & shortsChosen == 0 else { return nil }
+        let updated = (flags & ~shortsOn) | shortsChosen | (flags & watchOn != 0 ? shortsOn : 0)
+        keys[index] = "f7=" + String(updated, radix: 16)
+        return keys.joined(separator: "&")
+    }
+
+    /// The PREF to store for a page on `host`, or nil for none: the domain
+    /// cookie over a host-only one, with only f7 changed and the rest kept.
+    static func update(_ cookies: [HTTPCookie], host: String) -> HTTPCookie? {
+        let prefs = cookies.filter { cookie in
+            let domain = cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain
+            return cookie.name == "PREF" && (host == domain || host.hasSuffix("." + domain))
+        }
+        guard let pref = prefs.first(where: { $0.domain.hasPrefix(".") }) ?? prefs.first,
+              let value = withShortsChoice(pref.value), var properties = pref.properties else { return nil }
+        properties[.value] = value
+        return HTTPCookie(properties: properties)
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let values = message.body as? [String], values.contains(where: { Self.withShortsChoice($0) != nil })
+        else { return }
+        MainActor.assumeIsolated {
+            let host = message.frameInfo.securityOrigin.host
+            // youtube-nocookie.com keeps no preferences: the page script
+            // skips it, and so does this, should a message come from it.
+            guard message.frameInfo.isMainFrame, YouTubeAds.hostsThisRun.contains(host),
+                  !host.hasSuffix("youtube-nocookie.com"),
+                  let jar = message.webView?.configuration.websiteDataStore.httpCookieStore else { return }
+            Task { @MainActor in
+                if let pref = Self.update(await jar.allCookies(), host: host) { await jar.setCookie(pref) }
+            }
+        }
     }
 }

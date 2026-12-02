@@ -24,7 +24,8 @@ enum ColumnMenu {
             menu.addItem(item)
         }
         add("New Tab") { [weak browser] in browser?.launch() }
-        if browser.prefs.showsPinFolders, !browser.websitePopup {
+        // Pins are a regular window's: the private window keeps none.
+        if browser.prefs.showsPinFolders, browser.regularWindow {
             add("New Folder") { [weak browser] in _ = browser?.newPinFolder() }
             add("New Live Folder…") { [weak browser] in
                 guard let browser else { return }
@@ -36,7 +37,9 @@ enum ColumnMenu {
             add("Paste and Go") { [weak browser] in browser?.open(url, foreground: true) }
         }
         menu.addItem(.separator())
-        add("Hide Sidebar") { [weak browser] in browser?.toggleFold() }
+        // As View says it: a hidden column, out over the page because the
+        // pointer brought it, is right-clicked only then, and ⌘S keeps it.
+        add(browser.foldTitle) { [weak browser] in browser?.toggleFold() }
         add("Sidebar Settings…") { [weak browser] in
             browser?.settingsPage = .tabs
             browser?.tuning = true

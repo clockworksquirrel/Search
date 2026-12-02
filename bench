@@ -131,6 +131,10 @@
     ./bench quit                       test run: quit the app as ⌘Q does
     ./bench middle ID X Y              test run: the middle button clicked at X Y of a tab's page
     ./bench pin ID [off|home]          test run: pin a tab, unpin it, or double-click it (home)
+    ./bench scrollframes [bare] [census] test run, probe started hidden: the page in front flung up and down in the
+                                       window staged off every screen (or a bare WKWebView beside it), each display
+                                       frame timed; census: the window's layers the window server draws apart
+                                       (Tests/scroll_perf.py drives it)
     ./bench fill [STEPS]               test run: the page reporting its scroll STEPS times, each timed until the window rests
     ./bench peek URL|close             test run: the peek panel over the tab in front, as a shift-click opens it
     ./bench window                     test run: open the browser's window if a hidden probe came up without it
@@ -155,14 +159,14 @@
                                        import on|off|extensions|BROWSER,
                                        look light|dark|system, sidebar on|off, side left|right, spaces on|off, sharedpins on|off, swipepages on|off, confirm on|off, hides on|off,
                                        folded on|off, peek on|off, peeklink keep|close, pages120 never|onPower|always,
-                                       cards on|off (the page as a card), fullscreen on|off (test run: the
+                                       cards on|off (the page as a card), glass on|off, shield on|off (test run), fullscreen on|off (test run: the
                                        window's full screen as the chrome sees it, the window staying put),
                                        gpc on|off, clickids on|off (test run: Settings › Privacy's switches)
 
-Needs Settings › General › "Let a script drive Search" switched on in the
-running app. IDs are the first characters of a tab's id, as `tabs` prints
-them. With --test, talks to a SEARCH_PROBE run instead of the real one;
-with --world NAME, to a SEARCH_PROBE=NAME run, the world "Search (NAME)".
+Needs Settings › About › Developer › "Let a script drive Search" switched on
+in the running app. Copy the token there and set SEARCH_BENCH_TOKEN in the
+environment. IDs are the first characters of a tab's id, as `tabs` prints
+them. With --test or --world NAME, talks to a test run without a token.
 """
 
 import json
@@ -185,7 +189,7 @@ def ask(path, request):
         try:
             s.connect(path)
         except (FileNotFoundError, ConnectionRefusedError):
-            sys.exit("Search isn't listening — is it open, with Settings › General › "
+            sys.exit("Search isn't listening — is it open, with Settings › About › Developer › "
                      "“Let a script drive Search” on?")
         s.sendall((json.dumps(request) + "\n").encode())
         chunks = []
@@ -555,6 +559,10 @@ def main(argv):
         request["id"] = args[0]
         request["off"] = args[1:] == ["off"]
         request["home"] = args[1:] == ["home"]
+    elif verb == "scrollframes":
+        if any(a not in ("bare", "census") for a in args): sys.exit("usage: bench scrollframes [bare] [census]")
+        request["bare"] = "bare" in args
+        if "census" in args: request["action"] = "census"
     elif verb == "fill":
         if len(args) > 1: sys.exit("usage: bench fill [STEPS]")
         if args: request["steps"] = int(args[0])
@@ -644,6 +652,9 @@ def main(argv):
     elif verb not in ("tabs", "probe", "extensions", "import-preview", "quit"):
         sys.exit(f"unknown command “{verb}” — see bench help")
 
+    token = os.environ.get("SEARCH_BENCH_TOKEN") if world is None else None
+    if token:
+        request["token"] = token
     answer = ask(os.path.join(folder(world), "bench.sock"), request)
     # A test run that let a window onto a screen has failed, whatever it was doing.
     if answer.get("onScreen"):

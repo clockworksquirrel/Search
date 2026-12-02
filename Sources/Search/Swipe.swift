@@ -80,10 +80,15 @@ enum Swipe {
       // sideways: a page scrolled down a moment ago can still be swiped,
       // and so can one pinched in whose side bounces under the swipe
       // without its place changing.
-      var moved = new WeakMap(), at = new WeakMap();
+      // Each box's sideways place as last read, unclamped: a scroll that
+      // left it where it was (every scroll down a page) is done with before
+      // the box's width is asked for, which lays the page out.
+      var moved = new WeakMap(), at = new WeakMap(), raw = new WeakMap();
       function mark(el) {
         var root = el === document.documentElement, vv = window.visualViewport;
         var x = root ? (vv ? vv.pageLeft : window.scrollX) : el.scrollLeft;
+        if (raw.has(el) && raw.get(el) === x) return;
+        raw.set(el, x);
         // A side bouncing past its edge is not moving along: held to it.
         var max = root ? document.documentElement.scrollWidth - (vv ? vv.width : window.innerWidth) : el.scrollWidth - el.clientWidth;
         x = Math.max(0, Math.min(Math.max(0, max), x));
@@ -168,7 +173,26 @@ enum Swipe {
         return held(s.overscrollBehaviorX) && !held(s.overscrollBehaviorY);
       }
 
-      window.addEventListener('wheel', function (e) {
+      // Listened for only while a swipe may be going on: armed by the app
+      // as a gesture first leans sideways (PageView.armSwipe), and let go
+      // by itself `keep` ms after the last. A wheel
+      // listener, even a passive one, has WebKit send every wheel event to
+      // the page's main thread, hit-test it and hand it out, and keep the
+      // page's event regions up to date as it scrolls: two thirds of what a
+      // page in Search spent scrolling over the same page in a bare
+      // WKWebView.
+      var armed = false, rest = 0;
+      function disarm() {
+        armed = false;
+        window.removeEventListener('wheel', onWheel, { passive: true, capture: true });
+      }
+      window.__officeSwipeArm = function (keep) {
+        clearTimeout(rest);
+        if (!keep) { if (armed) disarm(); return; }
+        if (!armed) { armed = true; window.addEventListener('wheel', onWheel, { passive: true, capture: true }); }
+        rest = setTimeout(disarm, keep);
+      };
+      function onWheel(e) {
         if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
         edges = [];
         if (rootHolds()) return say(true);
@@ -180,7 +204,7 @@ enum Swipe {
         // handler has run, and this one runs first. A box's scroll event
         // comes with the next frame, so that is waited for too.
         setTimeout(function () { say(e.defaultPrevented || !resting(those)); }, 50);
-      }, { passive: true, capture: true });
+      }
     })();
     """
 
@@ -206,6 +230,9 @@ struct Pull: Equatable {
     /// Going back from the first page, where back means leaving: the small
     /// window closes rather than the page changing (see PageView.leave).
     var leaves = false
+    /// ⌘ held during the swipe: releasing opens the destination page in a new
+    /// tab instead of replacing this one (#1924).
+    var newTab = false
 }
 
 /// A page in the list a held swipe shows.

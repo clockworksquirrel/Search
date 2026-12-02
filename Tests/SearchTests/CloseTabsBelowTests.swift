@@ -155,6 +155,44 @@ final class CloseTabsBelowTests: XCTestCase {
         }
     }
 
+    func testCloseOtherTabsIsOneStepAndBringsItsGroupsBack() {
+        withBrowser(count: 5) { browser, tabs in
+            browser.prefs.usesTabGroups = true
+            let work = browser.addTabGroup(containing: tabs[0])
+            browser.move(tabs[1], toGroup: work)
+            let reading = browser.addTabGroup(containing: tabs[2])
+            browser.move(tabs[3], toGroup: reading)
+            browser.select(tabs[4])
+
+            browser.closeOthers(but: tabs[4])
+            XCTAssertEqual(browser.tabs.map(\.id), [tabs[4].id])
+            XCTAssertTrue(browser.tabGroups.isEmpty)
+            XCTAssertEqual(browser.recentlyClosed.count, 1)
+            XCTAssertEqual(browser.reopenTitle, "Reopen 4 Closed Tabs")
+
+            browser.reopen()
+            XCTAssertEqual(browser.tabs.compactMap(\.address), tabs.compactMap(\.address))
+            XCTAssertEqual(browser.tabGroups.map(\.id), [work, reading])
+            XCTAssertEqual(browser.tabs.map(\.groupID), [work, work, reading, reading, nil])
+            XCTAssertEqual(browser.activeID, tabs[4].id)
+            XCTAssertTrue(browser.ghosts.isEmpty)
+        }
+    }
+
+    func testCloseOtherPickedTabsIsOneStep() {
+        withBrowser(count: 5) { browser, tabs in
+            let keep = [tabs[1], tabs[3]]
+            browser.select(tabs[1])
+            browser.closeOthers(but: keep)
+            XCTAssertEqual(browser.tabs.map(\.id), keep.map(\.id))
+            XCTAssertEqual(browser.recentlyClosed.count, 1)
+            XCTAssertEqual(browser.reopenTitle, "Reopen 3 Closed Tabs")
+
+            browser.reopen()
+            XCTAssertEqual(browser.tabs.compactMap(\.address), tabs.compactMap(\.address))
+        }
+    }
+
     func testClearAndCloseGroupKeepTheirBatchLabelsAndHistoryActions() throws {
         try withBrowser { browser, tabs in
             browser.prefs.usesTabGroups = true
@@ -177,19 +215,81 @@ final class CloseTabsBelowTests: XCTestCase {
         }
     }
 
+    func testClearTakesEveryLooseTabUnlessTurnedOn() {
+        TestWorld.enter()
+        let key = "tabs.clearKeepsFront", was = Store.settings.object(forKey: key)
+        Store.settings.removeObject(forKey: key)
+        XCTAssertFalse(Preferences().clearKeepsFront, "off unless turned on")
+        Store.settings.set(was, forKey: key)
+        withBrowser(count: 4) { browser, tabs in
+            browser.select(tabs[1])
+            browser.clearTabs()
+            XCTAssertEqual(browser.tabs.count, 1)
+            XCTAssertTrue(browser.tabs[0].isBlank, "off: one click clears the tab on screen too")
+        }
+    }
+
+    func testClearKeepsActiveLooseTabOnFirstClickAndClearsItOnSecond() {
+        withBrowser(count: 4) { browser, tabs in
+            browser.prefs.clearKeepsFront = true
+            browser.select(tabs[1])
+            let active = tabs[1]
+
+            // First click: clears the 3 background loose tabs and keeps the active tab open (#1976).
+            browser.clearTabs()
+            XCTAssertEqual(browser.tabs.map(\.id), [active.id])
+            XCTAssertEqual(browser.activeID, active.id)
+            XCTAssertEqual(browser.reopenTitle, "Reopen 3 Cleared Tabs")
+
+            // ⇧⌘T brings all 3 cleared tabs back while keeping the active tab in front.
+            browser.reopen()
+            XCTAssertEqual(browser.tabs.compactMap(\.address), tabs.compactMap(\.address))
+            XCTAssertEqual(browser.activeID, active.id)
+
+            // First click clears background tabs; second click clears the remaining active tab too.
+            browser.clearTabs()
+            XCTAssertEqual(browser.tabs.map(\.id), [active.id])
+            browser.clearTabs()
+            XCTAssertEqual(browser.tabs.count, 1)
+            XCTAssertTrue(browser.tabs[0].isBlank, "Second Clear closes the remaining active tab into a blank tab")
+            XCTAssertFalse(browser.tabs.contains { $0.id == active.id })
+        }
+    }
+
+    func testClearKeepsActiveSplitPairOnFirstClickAndClearsItOnSecond() {
+        withBrowser(count: 4) { browser, tabs in
+            browser.prefs.splitView = true
+            browser.prefs.clearKeepsFront = true
+            browser.pair(tabs[2], with: tabs[1], onLeft: false)
+            browser.select(tabs[1])
+
+            // First click keeps both halves of the active Split View pair.
+            browser.clearTabs()
+            XCTAssertEqual(Set(browser.tabs.map(\.id)), Set([tabs[1].id, tabs[2].id]))
+            XCTAssertEqual(browser.reopenTitle, "Reopen 2 Cleared Tabs")
+
+            // Second click clears both halves of the active pair too.
+            browser.clearTabs()
+            XCTAssertEqual(browser.tabs.count, 1)
+            XCTAssertTrue(browser.tabs[0].isBlank)
+        }
+    }
+
     private func withBrowser(count: Int = 4, _ body: (Browser, [Tab]) throws -> Void) rethrows {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         let browser = Browser(record: WindowRecord())
         let prefs = browser.prefs
-        let saved = (prefs.usesTabGroups, prefs.splitView)
+        let saved = (prefs.usesTabGroups, prefs.splitView, prefs.clearKeepsFront)
         defer {
             browser.closeAll()
             prefs.usesTabGroups = saved.0
             prefs.splitView = saved.1
+            prefs.clearKeepsFront = saved.2
         }
         prefs.usesTabGroups = false
         prefs.splitView = false
+        prefs.clearKeepsFront = false
         for number in 1...count {
             if number > 1 { browser.newTab() }
             browser.tabs.last?.restore(url: URL(string: "about:blank#\(number)")!, title: "Tab \(number)")
