@@ -5,7 +5,16 @@ import Combine
 // A window, a row of titles, and a field. Typing an address gets you a page;
 // there is nothing else to learn and nothing else to press.
 
+/// Where the program starts: as the keeper of a pairing with Apple Passwords
+/// (AppleKeeper.swift), before anything of the app is made, or as Search.
 @main
+enum Start {
+    static func main() {
+        if #available(macOS 15.4, *) { AppleKeeper.runIfAsked() }
+        SearchApp.main()
+    }
+}
+
 struct SearchApp: App {
     /// The window in front's browser, for the menus (see Windows.swift).
     @StateObject private var front = Front.shared
@@ -1098,6 +1107,9 @@ struct ContentView: View {
             if let offer = browser.offering {
                 PasswordOffer(browser: browser, offer: offer)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let offer = browser.cardOffering {
+                CardSaveOffer(browser: browser, offer: offer)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             StoreOffer(browser: browser)
             if browser.veiling {
@@ -1109,6 +1121,7 @@ struct ContentView: View {
         .animation(Motion.settle, value: browser.veiling)
         .animation(Motion.settle, value: browser.asking)
         .animation(Motion.settle, value: browser.offering)
+        .animation(Motion.settle, value: browser.cardOffering)
     }
 
     /// The address field: raised over a page by ⌘L or ⌘K, and standing on its
@@ -2069,7 +2082,7 @@ struct ContentView: View {
             !browser.reviewing && browser.styling == nil && !browser.bookmarksOpen &&
             !browser.veiling && !browser.summoning && !browser.makingSpace &&
             !browser.peekInFront && browser.editingTab == nil &&
-            browser.asking == nil && browser.offering == nil && browser.suggesting == nil
+            browser.asking == nil && browser.offering == nil && browser.cardOffering == nil && browser.suggesting == nil
     }
 
     /// The keys of the top row, by where they sit rather than what they type.
