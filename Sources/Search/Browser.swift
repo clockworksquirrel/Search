@@ -2187,7 +2187,16 @@ final class Browser: NSObject, ObservableObject {
     /// History, in a tab.
     var recalling: Bool {
         get { pageTab(.history) != nil }
-        set { if newValue { show(InternalPage(.history)) } else { putAway(.history) } }
+        set {
+            if newValue {
+                // With the spaces out and Settings › Spaces' switch on,
+                // beside the tray instead (SpacesSpread.swift).
+                if !takenBySpread(.history) { show(InternalPage(.history)) }
+            } else {
+                leaveSpread(.history)
+                putAway(.history)
+            }
+        }
     }
     /// Downloads, in a tab.
     var hoarding: Bool {
@@ -3213,9 +3222,15 @@ final class Browser: NSObject, ObservableObject {
     /// The downloads button this window shows, for a flight to aim at.
     let doorSpot = DoorSpot()
 
+    /// The page the copy keys are about: a peek, while it is over the page
+    /// (#2062), else the tab in front.
+    var tabInFront: Tab? { (peekInFront ? peekTab : nil) ?? active }
+
     /// ⌘⇧C. The address, in the clipboard, and a line that says as much.
-    func copyAddress(to board: NSPasteboard = .general) {
-        guard let url = active?.address else { return }
+    /// From a tab's right-click menu, that tab's, which stays where it is
+    /// (#2061).
+    func copyAddress(of tab: Tab? = nil, to board: NSPasteboard = .general) {
+        guard let url = (tab ?? tabInFront)?.address else { return }
         board.clearContents()
         board.setString(url.absoluteString, forType: .string)
         announce("Address copied")
@@ -3228,8 +3243,8 @@ final class Browser: NSObject, ObservableObject {
     }
 
     /// ⌥⇧⌘C. The address without its tracking parameters (CleanLink).
-    func copyCleanLink() {
-        guard let url = active?.address else { return }
+    func copyCleanLink(of tab: Tab? = nil) {
+        guard let url = (tab ?? tabInFront)?.address else { return }
         CleanLink.copy(url)
         announce("Clean link copied")
     }
@@ -3244,8 +3259,8 @@ final class Browser: NSObject, ObservableObject {
 
     /// For pasting into notes and messages that read Markdown: a title that
     /// links, not a bare address to explain in your own words.
-    func copyMarkdownLink() {
-        guard let tab = active, let url = tab.address else { return }
+    func copyMarkdownLink(of tab: Tab? = nil) {
+        guard let tab = tab ?? tabInFront, let url = tab.address else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(Browser.markdownLink(Browser.ownTitle(of: tab), url), forType: .string)
         announce("Link copied")
@@ -4183,6 +4198,16 @@ final class Browser: NSObject, ObservableObject {
         // A site's own style (see SiteStyles.swift), written or switched off.
         SiteStyles.shared.changed
             .sink { [weak self] host in self?.restyle(host) }
+            .store(in: &bag)
+
+        // Your own page scripts (UserScripts.swift): toggled or reloaded.
+        UserScripts.shared.changed
+            .sink { [weak self] in
+                guard let self else { return }
+                for tab in tabs + parkedTabs {
+                    tab.arm(hiding: curtain.css(on: curtain.host(of: tab.address)))
+                }
+            }
             .store(in: &bag)
 
         // Dark pages (see Dusk.swift), turned on or off, paused, or switched
@@ -6458,6 +6483,27 @@ final class Browser: NSObject, ObservableObject {
         return tabs.dropFirst(end + 1).filter { $0.pin == nil }
     }
 
+    /// The loose tabs above this one (to its left with tabs across the top),
+    /// as tabsBelow's are below: pins stay, and so do both pages of the
+    /// clicked split.
+    func tabsAbove(_ tab: Tab) -> [Tab] {
+        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return [] }
+        let members = split(for: tab)?.tabs ?? []
+        let start = members.compactMap { id in tabs.firstIndex { $0.id == id } }.min().map { min(index, $0) } ?? index
+        return tabs.prefix(start).filter { $0.pin == nil }
+    }
+
+    /// Close Tabs Above (Close Tabs to the Left across the top), as Close
+    /// Tabs Below: one step for ⇧⌘T.
+    func closeTabsAbove(_ tab: Tab) {
+        let going = tabsAbove(tab)
+        guard !going.isEmpty else { return }
+        closingTogether(.tabs) { _ in
+            if going.contains(where: { $0.id == activeID }) { select(tab) }
+            closeGoing(going)
+        }
+    }
+
     func closeTabsBelow(_ tab: Tab) {
         let going = tabsBelow(tab)
         guard !going.isEmpty else { return }
@@ -7175,23 +7221,39 @@ final class Browser: NSObject, ObservableObject {
     /// reopens with those, as Move to Space does. Not a pin: pins are
     /// already in every window.
     func moveToWindow(_ tab: Tab, _ target: Browser?, at point: NSPoint? = nil) {
-        guard target.map({ acceptsMove(of: tab, to: $0) }) ?? !privateWindow else { return }
-        guard tab.pin == nil, !tab.bench, target !== self, tabs.contains(where: { $0.id == tab.id }),
-              target != nil || tabs.count > 1 || !tab.isBlank
+        moveToWindow([tab], target, at: point)
+    }
+
+    /// Several tabs carried together: receive all of them before opening the
+    /// new window, so one drag makes one destination and keeps their order.
+    func moveToWindow(_ moving: [Tab], _ target: Browser?, at point: NSPoint? = nil) {
+        guard !moving.isEmpty,
+              target.map({ destination in moving.allSatisfy { acceptsMove(of: $0, to: destination) } }) ?? !privateWindow
+        else { return }
+        guard moving.allSatisfy({ tab in
+            tab.pin == nil && !tab.bench && tabs.contains(where: { $0.id == tab.id })
+        }), target !== self, target != nil || tabs.count > 1 || moving.contains(where: { !$0.isBlank })
         else { return }
         let destination = target ?? Browser(record: WindowRecord(space: spaceID))
-        // With Same tabs in every window, it is there already: that window
-        // goes to it, and this one keeps it (see Twins.swift).
-        if !showTwin(tab, in: destination) {
-            detach(tab)
-            destination.receive(tab)
+        for tab in moving {
+            // With Same tabs in every window, it is there already: that window
+            // goes to it, and this one keeps it (see Twins.swift).
+            if !showTwin(tab, in: destination) {
+                detach(tab)
+                destination.receive(tab)
+            }
         }
         if target == nil {
             // Dragged out: the new window where the tab was let go, its row
             // under the hand.
             let frame = point.map { p -> NSRect in
                 let size = window?.frame.size ?? NSSize(width: 1180, height: 780)
-                return NSRect(x: p.x - 120, y: p.y - size.height + 20, width: size.width, height: size.height)
+                let placed = NSRect(x: p.x - 120, y: p.y - size.height + 20, width: size.width, height: size.height)
+                // Inside the screen it lands on: let go over a page near the
+                // bottom of the screen, a window this size hung off it.
+                guard let screen = (NSScreen.screens.first { $0.frame.contains(p) } ?? window?.screen)?.visibleFrame
+                else { return placed }
+                return Browser.keep(placed, in: screen)
             }
             Browsers.open(destination, frame: frame)
         } else {
@@ -7203,14 +7265,55 @@ final class Browser: NSObject, ObservableObject {
     /// the window it was let go over, or a new one there, as in Chrome and
     /// Safari. False when it was let go over this window, where the drag
     /// keeps its meaning, or can't leave (a pin).
-    func dragOut(_ tab: Tab, at point: NSPoint = NSEvent.mouseLocation) -> Bool {
-        guard tab.pin == nil, !tab.bench, !privateWindow, isPastEdge(point) else { return false }
-        // A window that can't take it is passed over, as a popup is.
-        let over = Browsers.all.first { $0.isOpen && acceptsMove(of: tab, to: $0) && $0.window?.frame.contains(point) == true }
-        guard over != nil || tabs.count > 1 else { return false }
+    ///
+    /// `tearing`: pulled down out of the row across the top, and let go over
+    /// this window's own page: a window of its own there too, as Chrome and
+    /// Safari do (#734). A window that fills the screen has no outside to
+    /// let go in, so before, a tab couldn't leave it by dragging at all.
+    /// Another Search window in front of the page there takes it instead.
+    func dragOut(_ tab: Tab, at point: NSPoint = NSEvent.mouseLocation, tearing: Bool = false) -> Bool {
+        guard tab.pin == nil, !tab.bench, !privateWindow else { return false }
+        let past = isPastEdge(point)
+        guard past || tearing else { return false }
+        // The tabs picked with it go along (#2042); a tab alone goes alone,
+        // its split's other page staying here as before (carried would bring it).
+        let picked = pickedTabs
+        let moving = picked.count > 1 && picked.contains(where: { $0.id == tab.id })
+            ? carried(with: tab).filter { $0.pin == nil && !$0.bench } : [tab]
+        guard !moving.isEmpty else { return false }
+        let takes = { (destination: Browser) in moving.allSatisfy { self.acceptsMove(of: $0, to: destination) } }
+        // A window that can't take them is passed over, as a popup is. Over
+        // this one, only a window in front of it at that point counts.
+        let over: Browser?
+        if past {
+            over = Browsers.all.first { $0.isOpen && takes($0) && $0.window?.frame.contains(point) == true }
+        } else {
+            over = Browser.front(at: point, among: Browsers.all.filter { $0.isOpen && $0.window?.frame.contains(point) == true })
+                .flatMap { $0 !== self && takes($0) ? $0 : nil }
+        }
+        // Torn off into a new window, something stays behind, as with one tab.
+        guard over != nil || tabs.count > moving.count else { return false }
         // After the drag has let go, not inside it.
-        DispatchQueue.main.async { [weak self] in self?.moveToWindow(tab, over, at: point) }
+        DispatchQueue.main.async { [weak self] in self?.moveToWindow(moving, over, at: point) }
         return true
+    }
+
+    /// Of the windows at a point, the one in front.
+    static func front(at point: NSPoint, among browsers: [Browser]) -> Browser? {
+        let order = NSApp.orderedWindows
+        return browsers.min { a, b in
+            (a.window.flatMap { order.firstIndex(of: $0) } ?? .max) < (b.window.flatMap { order.firstIndex(of: $0) } ?? .max)
+        }
+    }
+
+    /// A window's frame moved as little as it takes to sit inside `screen`;
+    /// one larger than the screen keeps its top left corner on it.
+    nonisolated static func keep(_ frame: NSRect, in screen: NSRect) -> NSRect {
+        var kept = frame
+        kept.origin.x = min(max(frame.minX, screen.minX), max(screen.minX, screen.maxX - frame.width))
+        kept.origin.y = max(min(frame.minY, screen.maxY - frame.height), screen.minY)
+        if kept.maxY > screen.maxY { kept.origin.y = screen.maxY - frame.height }
+        return kept
     }
 
     /// Out of this window, with a little slack: a tab let go there leaves it.
@@ -10547,6 +10650,7 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        (webView as? PageView)?.documentIn = false
         cancelDisplay(for: webView)
         // What the page behind asked and is still waiting to ask goes with
         // the page: shown later, it would pass for the next page's question.
@@ -11654,6 +11758,13 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
             self.duskLook(tab, then: done)
         }
         if let page = webView as? PageView { page.showFirstFrame(after: look) } else { look {} }
+    }
+
+    /// The document is in, DOMContentLoaded (PageView.documentIn). WebKit
+    /// tells a navigation delegate that has this method.
+    @objc(_webView:navigationDidFinishDocumentLoad:)
+    func webView(_ webView: WKWebView, navigationDidFinishDocumentLoad navigation: WKNavigation?) {
+        (webView as? PageView)?.documentIn = true
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

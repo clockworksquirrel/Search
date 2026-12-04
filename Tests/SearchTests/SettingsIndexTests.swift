@@ -52,6 +52,15 @@ final class SettingsIndexTests: XCTestCase {
         }
     }
 
+    func testFullURLSettingIsFindableByAddressAndProtocol() {
+        let row = SettingsIndex.item("address.shown")
+        XCTAssertEqual(row?.title, "Always show the address bar")
+        XCTAssertEqual(row?.group, "window")
+        for word in ["full URL", "address bar", "HTTPS", "protocol"] {
+            XCTAssertTrue(SettingsIndex.find(word).contains { $0.id == "address.shown" }, word)
+        }
+    }
+
     func testOldSectionNames() {
         XCTAssertEqual(SettingsPanel.Page.named("shortcuts"), .keyboard)
         XCTAssertEqual(SettingsPanel.Page.named("downloads"), .general)
@@ -384,6 +393,8 @@ final class SettingsIndexTests: XCTestCase {
         // Under Advanced, or a line of a row of several, still found.
         XCTAssertTrue(SettingsIndex.find("middle button").contains { $0.id == "autoscroll" })
         XCTAssertTrue(SettingsIndex.find("liquid glass").contains { $0.id == "tabs.liquid" })
+        XCTAssertTrue(SettingsIndex.find("glass on pinned").contains { $0.id == "tabs.liquid.pins" })
+        XCTAssertTrue(SettingsIndex.lines(of: "tabs.liquid").contains { $0.id == "tabs.liquid.pins" })
         XCTAssertTrue(SettingsIndex.find("double click rename").contains { $0.id == "tabs.clickRenames" })
         XCTAssertTrue(SettingsIndex.find("backspace").contains { $0.id == "keys.backspaceBack" })
         XCTAssertTrue(SettingsIndex.find("smooth scrolling").contains { $0.id == "wheel.smooth" && $0.advanced && $0.within == "mouse.habits" })
@@ -440,5 +451,26 @@ final class SettingsIndexTests: XCTestCase {
         XCTAssertTrue(browser.prefs.floatingColumn)
         XCTAssertTrue(Preferences().floatingColumn)
         XCTAssertTrue(browser.columnFloats, "Folded sidebar floats as a rounded card in Edge to edge mode when enabled")
+    }
+
+    func testDownloadIconsAreOffByDefaultAndFindable() {
+        let saved = Store.settings.object(forKey: "downloads.icons")
+        defer { Store.settings.set(saved, forKey: "downloads.icons") }
+        Store.settings.removeObject(forKey: "downloads.icons")
+
+        let prefs = Preferences()
+        XCTAssertFalse(prefs.downloadIcons, "a download's buttons keep their words unless asked")
+        XCTAssertNil(Store.settings.object(forKey: "downloads.icons"))
+
+        let row = SettingsIndex.item("downloads.icons")
+        XCTAssertEqual(row?.page, .general)
+        XCTAssertEqual(row?.advanced, true)
+        XCTAssertTrue(SettingsIndex.find("show in finder icon").contains { $0.id == "downloads.icons" })
+        XCTAssertTrue(SettingsIndex.find("remove x").contains { $0.id == "downloads.icons" })
+        XCTAssertTrue(SettingsIndex.find("resume icon").contains { $0.id == "downloads.icons" })
+
+        XCTAssertTrue(SettingsIndex.apply("downloads.icons", true, to: prefs))
+        XCTAssertTrue(prefs.downloadIcons)
+        XCTAssertTrue(Preferences().downloadIcons, "kept across launches")
     }
 }
