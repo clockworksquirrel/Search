@@ -1040,6 +1040,7 @@ private struct TabPill: View, Equatable {
         if tab.bench && !tab.agent { room -= Metrics.tabGlyph + Metrics.tabSpacing }
         if tab.shy { room -= Metrics.tabGlyph + Metrics.tabSpacing }
         if tab.recording { room -= Metrics.tabGlyph + Metrics.tabSpacing }
+        room -= CGFloat(CaptureSign.count(tab)) * (Metrics.tabGlyph + Metrics.tabSpacing)
         if !tab.blockedPopups.isEmpty { room -= Metrics.tabSign + Metrics.tabSpacing }
         if tab.translation != nil { room -= Metrics.tabSign + Metrics.tabSpacing }
         return room
@@ -1251,6 +1252,9 @@ private struct TabPill: View, Equatable {
                         .foregroundStyle(colour.opacity(0.8))
                         .help("Recording")
                 }
+                // The camera and the microphone the page has, each to pause
+                // (CaptureSign.swift).
+                CaptureSign(tab: tab, colour: colour)
                 // A window the page asked for was refused (BlockedPopups).
                 PopupSign(browser: browser, tab: tab, colour: colour)
                 // The page is translated (Translate.swift).
@@ -1329,7 +1333,9 @@ private struct TabPill: View, Equatable {
                 // A pinned square among the faint grey of the others: the
                 // darker grey the column's live pin wears too. Under a pane
                 // of Liquid Glass, the glass is a tab's ground.
-                Rectangle().fill(pinned ? greys.pinLive : (liquid ? Color.clear : greys.wash))
+                // A tab down to its mark is a square among squares too:
+                // in a dark window it takes that darker grey (Greys.markLive).
+                Rectangle().fill(pinned ? greys.pinLive : (liquid ? Color.clear : compact ? greys.markLive : greys.wash))
                 // Not on a pinned square, nor a tab down to its mark. Thirty
                 // points of grey filling from the left behind a single letter
                 // says nothing about anything — it needs the width of a title
@@ -2330,6 +2336,7 @@ struct TabMenu: View {
                 .disabled(!tab.isWeb || tab.shy)
         }
         Button(tab.muted ? "Unmute Tab" : "Mute Tab") { tab.toggleMute() }
+        CaptureMenuItems(tab: tab)
         // Its page let go of now, as it would be after half an hour unseen:
         // the row keeps its title and picture, and it loads again when gone
         // to. Not the tab on screen, nor one that has to stay awake (#310).

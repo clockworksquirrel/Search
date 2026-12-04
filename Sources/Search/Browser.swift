@@ -1447,6 +1447,7 @@ final class Browser: NSObject, ObservableObject {
             else { return }
             let mine = suggesting?.tab == tab.id ? suggesting?.logins ?? [] : []
             let apple = ApplePasswords.offered(found, to: appleHost, wide: wide, besides: mine)
+            if mine.isEmpty { ApplePasswords.noteNoneOffered(found, offered: apple.count, wide: wide) }
             guard !apple.isEmpty else { return }
             if var up = suggesting, up.tab == tab.id {
                 up.apple = apple
@@ -3489,6 +3490,11 @@ final class Browser: NSObject, ObservableObject {
     /// down the map draws each space's, its tab in front in the middle
     /// (SideBar.mapPage).
     var columnScrolled: (space: UUID, y: CGFloat)?
+    /// Where the column's rows are in its view, for the picture ColumnCarry
+    /// slides out: only they move, the strip above and the foot below stand
+    /// still. Not published: it changes as the rows are laid out, and must
+    /// not redraw the window.
+    var columnRows: CGRect?
     var mapScrolled: [UUID: CGFloat] = [:]
     /// What the map was last told of the column's scroll (mapScroll).
     var mapDrew: (fits: Bool, scrolled: CGFloat?) = (true, nil)
@@ -7296,11 +7302,18 @@ final class Browser: NSObject, ObservableObject {
             over = Browser.front(at: point, among: Browsers.all.filter { $0.isOpen && $0.window?.frame.contains(point) == true })
                 .flatMap { $0 !== self && takes($0) ? $0 : nil }
         }
-        // Torn off into a new window, something stays behind, as with one tab.
-        guard over != nil || tabs.count > moving.count else { return false }
+        guard canTearOff(moving, to: over) else { return false }
         // After the drag has let go, not inside it.
         DispatchQueue.main.async { [weak self] in self?.moveToWindow(moving, over, at: point) }
         return true
+    }
+
+    /// Whether `moving`, dragged out, can leave this window for `over`, or
+    /// for a new window when nil. Into a new window, a real page can go even
+    /// as the last tab, a blank tab taking its place here, as Move to New
+    /// Window does (#2036); a lone blank tab stays put.
+    func canTearOff(_ moving: [Tab], to over: Browser?) -> Bool {
+        over != nil || tabs.count > moving.count || moving.contains { !$0.isBlank }
     }
 
     /// Of the windows at a point, the one in front.
@@ -8519,9 +8532,17 @@ final class Browser: NSObject, ObservableObject {
             finished?(false)
             return
         }
-        tab.web.createPDF(configuration: WKPDFConfiguration()) { [weak self] result in
-            guard let self else { finished?(false); return }
-            keep(result, at: file, failed: "Couldn't export page", finished: finished)
+        // A page that scrolls inside a box gives the whole box, not what
+        // was on screen of it (PDFUnclip, idea 1762).
+        let web = tab.web
+        PDFUnclip.unclip(web) { [weak self] unclipped in
+            web.createPDF(configuration: WKPDFConfiguration()) { result in
+                let done = {
+                    guard let self else { finished?(false); return }
+                    self.keep(result, at: file, failed: "Couldn't export page", finished: finished)
+                }
+                if unclipped { PDFUnclip.restore(web, then: done) } else { done() }
+            }
         }
     }
 
@@ -9357,7 +9378,7 @@ final class Browser: NSObject, ObservableObject {
             let known = Vault.kept(for: host)
             // Nothing to ask about one that is already known. Only that
             // account's secret is read, not every one kept for the site.
-            if var same = known.first(where: { $0.user == user }).flatMap(Vault.login), same.password == password {
+            if var same = known.first(where: { $0.user == user }).flatMap(Vault.login), Vault.same(same.password, password) {
                 // Where it was last used is where it is offered from now on.
                 same.clear = clear
                 Vault.touch(same)
@@ -11336,6 +11357,12 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
         // A coding agent's tab never sees or hears you, whatever a site was
         // allowed before: a grant you gave the site was given to you.
         if tab(for: webView)?.agent == true { return decisionHandler(.deny) }
+        // Asked while the tab has the camera or the microphone paused: it
+        // waits until they are resumed there, then is asked as now.
+        if let tab = tab(for: webView), tab.holdWhilePaused(again: { [weak self, weak webView] in
+            guard let self, let webView else { return decisionHandler(.deny) }
+            self.askedForCapture(webView, origin: origin, frame: frame, type: type, decisionHandler: decisionHandler)
+        }, drop: { decisionHandler(.deny) }) { return }
         // An extension capturing, however it went about it: the pill says so.
         if #available(macOS 15.4, *) { ExtensionCapture.shared.watchCapture(webView, frame: frame) }
         let asker = frame.securityOrigin

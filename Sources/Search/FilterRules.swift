@@ -154,7 +154,7 @@ enum FilterRules {
         let pattern = filter[..<(optionStart ?? filter.endIndex)]
         let options = optionStart.map { filter[filter.index(after: $0)...].lowercased()
             .split(separator: ",", omittingEmptySubsequences: false) } ?? []
-        guard let patterns = patterns(for: pattern) else { return nil }
+        guard let patterns = patterns(for: pattern, exception: exception) else { return nil }
 
         var trigger: Rule = [:]
         var types: Set<String> = []
@@ -205,7 +205,7 @@ enum FilterRules {
         })
     }
 
-    private static func patterns(for filter: Substring) -> [String]? {
+    private static func patterns(for filter: Substring, exception: Bool = false) -> [String]? {
         guard !filter.isEmpty, filter.utf8.allSatisfy({ (32...126).contains($0) }) else { return nil }
         if filter.count > 2, filter.hasPrefix("/"), filter.hasSuffix("/") {
             let regex = String(filter.dropFirst().dropLast())
@@ -221,12 +221,15 @@ enum FilterRules {
             guard host.contains(where: { $0.isLetter || $0.isNumber }),
                   validDomain(Substring(host.replacingOccurrences(of: "*", with: "x"))) else { return nil }
             hostLength = host.count
+            // A block for a whole domain (`||host^`) takes a short pattern:
+            // with ~1M of them WebKit compiles and matches the long one far
+            // slower. The host still has to follow `//`, a dot or the `@` of
+            // credentials, so `user@host` is caught, and a colon may end it,
+            // so `host:x@other` is blocked too (only a made-up URL is).
+            // An exception keeps the exact pattern, so it never lets
+            // `allowed:x@tracker` through.
             domainOnly = rest.dropFirst(hostLength) == "^"
-            // Same anchor as UBlock.hostAnchor. The old one (optional userinfo
-            // group plus subdomain group) blew WebKit's DFA up: OISD big compiled
-            // to 283 MB and cost ~38 ms per subresource (11.4 s for 300 images),
-            // this one 68 MB and 9 ms for all 300 (2026-12-02 measurement).
-            prefix = "^[^:]+://+([^:/]+\\.)?"
+            prefix = domainOnly && !exception ? "^[a-z]+://([^/?#]*[.@])?" : "^[a-z][a-z0-9+.\\-]*://([^/?#@]+@)?([^/:?#@]+\\.)?"
         } else if rest.hasPrefix("|") {
             rest = rest.dropFirst()
             prefix = "^"
@@ -254,9 +257,10 @@ enum FilterRules {
         }
         let end = anchoredEnd ? "$" : ""
         if domainOnly {
-            // WebKit supplies a canonical URL with a path boundary. Require
-            // that boundary even after a port, so credentials cannot match.
-            return [pattern + "[:/]"]
+            // WebKit supplies a canonical URL with a path boundary. An
+            // exception requires that boundary even after a port, so
+            // credentials cannot match.
+            return [pattern + (exception ? "(:[0-9]+)?[/?#]" : "[/:]")]
         }
         // WebKit has no alternation. Other trailing separators match a
         // boundary character or the end of the URL.

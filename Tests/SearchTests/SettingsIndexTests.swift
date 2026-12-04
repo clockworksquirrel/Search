@@ -16,7 +16,7 @@ final class SettingsIndexTests: XCTestCase {
                            "swipe.history", "tabs.address", "links.show", "float.flicks", "spaces", "pins.list",
                            "newtab.floating", "search.shift", "search.shiftCustom", "tabs.swipeBackCloses",
                            "tabs.memory", "fold.loadingLine", "pins.colours", "pins.sameTab",
-                           "passwords.apple", "passwords.apple.keep", "window.glass"]
+                           "passwords.apple", "passwords.apple.keep", "window.glass", "layout.cards"]
 
     private func fresh(_ body: () -> Void) {
         let saved = touched.map { ($0, Store.settings.object(forKey: $0)) }
@@ -145,6 +145,21 @@ final class SettingsIndexTests: XCTestCase {
                 prefs.usesSpaces = false
                 XCTAssertTrue(SettingsIndex.applies(row, prefs))
             }
+        }
+    }
+
+    func testFullScreenCardSearchNamesBothRequirements() throws {
+        let row = try XCTUnwrap(SettingsIndex.find("full screen").first { $0.id == "layout.cardsFullScreen" })
+        fresh {
+            let prefs = Preferences()
+            prefs.sidebar = true
+            prefs.cards = false
+            XCTAssertFalse(SettingsIndex.applies(row, prefs))
+            XCTAssertEqual(SettingsIndex.needs(row, prefs), "Only with the tabs down a side and The page as a card on")
+            prefs.cards = true
+            XCTAssertTrue(SettingsIndex.applies(row, prefs))
+            prefs.sidebar = false
+            XCTAssertFalse(SettingsIndex.applies(row, prefs))
         }
     }
 
@@ -497,5 +512,33 @@ final class SettingsIndexTests: XCTestCase {
         XCTAssertTrue(SettingsIndex.apply("downloads.icons", true, to: prefs))
         XCTAssertTrue(prefs.downloadIcons)
         XCTAssertTrue(Preferences().downloadIcons, "kept across launches")
+    }
+    /// Idea 1772: the trackpad's taps on back and forward swipes are on for
+    /// everyone and can be turned off from Mouse and key habits.
+    func testSwipeTapsAreOnByDefaultFindableAndTurnOff() {
+        let saved = Store.settings.object(forKey: "swipe.taps")
+        defer {
+            Store.settings.set(saved, forKey: "swipe.taps")
+            PageView.swipeTaps = Store.settings.object(forKey: "swipe.taps") as? Bool ?? true
+        }
+        Store.settings.removeObject(forKey: "swipe.taps")
+
+        let prefs = Preferences()
+        XCTAssertTrue(prefs.swipeTaps, "the taps stay as they were for everyone who never touched it")
+        XCTAssertTrue(PageView.swipeTaps)
+        XCTAssertNil(Store.settings.object(forKey: "swipe.taps"))
+
+        let row = SettingsIndex.item("swipe.taps")
+        XCTAssertEqual(row?.within, "mouse.habits")
+        XCTAssertEqual(row?.advanced, true)
+        for words in ["haptic", "trackpad tap", "swipe feedback", "force touch"] {
+            XCTAssertTrue(SettingsIndex.find(words).contains { $0.id == "swipe.taps" }, words)
+        }
+
+        XCTAssertTrue(SettingsIndex.apply("swipe.taps", false, to: prefs))
+        XCTAssertFalse(prefs.swipeTaps)
+        XCTAssertFalse(PageView.swipeTaps, "the swipe reads it at once")
+        XCTAssertEqual(SettingsIndex.values(prefs)["swipe.taps"] as? Bool, false)
+        XCTAssertFalse(Preferences().swipeTaps, "kept across launches")
     }
 }

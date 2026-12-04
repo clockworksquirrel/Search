@@ -330,6 +330,7 @@ struct SideBar: View {
                 // the one on screen and the next one together, the next one
                 // coming in as this one goes, with nothing between them.
                 pages
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { [browser] in browser.columnRows = $0 }
 
                 Spacer(minLength: 0)
             }
@@ -2494,6 +2495,9 @@ private struct PinSquare: View, Equatable {
             if let page = peek {
                 PeekBadge(page: page, size: scale * 16 / 34)
                     .offset(x: scale * 4 / 34, y: -scale * 4 / 34)
+            } else {
+                // The camera or the microphone live (CaptureSign.swift).
+                CaptureDot(tab: tab)
             }
         }
         .animation(Motion.quick, value: peek?.id)
@@ -2722,6 +2726,9 @@ private struct SideRow: View, Equatable {
                             .foregroundStyle(colour.opacity(0.8))
                             .help("Recording")
                     }
+                    // The camera and the microphone the page has, each to
+                    // pause (CaptureSign.swift).
+                    CaptureSign(tab: tab, colour: colour)
                     // A window the page asked for was refused (BlockedPopups).
                     PopupSign(browser: browser, tab: tab, colour: colour)
                     // The page is translated (Translate.swift).
@@ -2844,8 +2851,9 @@ private struct SideRow: View, Equatable {
         .tabMemoryTitle(tab, enabled: prefs.showsTabMemory && interactive && !editing,
                         hovering: hovering, memory: $memory)
         .onHover(perform: hover)
-        // A pinned row's glance, as a square's (PinPreview.swift, #1834).
-        .modifier(SiteCardPanel.Square(id: tab.id, on: interactive && tab.pin != nil, row: true))
+        // A pinned row's glance, as a square's (PinPreview.swift, #1834), and
+        // any row's with Preview every tab on hover on (#2057).
+        .modifier(SiteCardPanel.Square(id: tab.id, on: interactive && (tab.pin != nil || prefs.tabPreviews), row: true))
         .onAppear { if interactive { Bench.rowAppeared(tab.id, hover: hover) } }
         .onDisappear { if interactive { Bench.rowDisappeared(tab.id) } }
         // Another space's tab come into this row (Browser.rowKey).
@@ -2870,7 +2878,7 @@ private struct SideRow: View, Equatable {
 
     private func hover(_ over: Bool) {
         hovering = over
-        if interactive, tab.pin != nil, !editing { PinPreview.hover(over, tab: tab, in: browser) }
+        if interactive, !editing, tab.pin != nil || prefs.tabPreviews { PinPreview.hover(over, tab: tab, in: browser) }
     }
 
     @ViewBuilder

@@ -1340,6 +1340,14 @@ final class Preferences: ObservableObject {
     @Published var escapeStopsLoading: Bool {
         didSet { store.set(escapeStopsLoading, forKey: "keys.escapeStops") }
     }
+    /// The trackpad's taps as a back or forward swipe arms, steps back and
+    /// walks the history list (idea 1772). On unless turned off.
+    @Published var swipeTaps: Bool {
+        didSet {
+            store.set(swipeTaps, forKey: "swipe.taps")
+            PageView.swipeTaps = swipeTaps
+        }
+    }
     /// A paused tab keeps the Mac's media keys even after Search goes to the
     /// background, instead of handing them back after ten seconds (#1989).
     /// Off unless asked for.
@@ -1657,6 +1665,13 @@ final class Preferences: ObservableObject {
     /// pointer rests on its heading (FolderPeek.swift). Off unless turned on.
     @Published var pinFolderPeek: Bool {
         didSet { store.set(pinFolderPeek, forKey: "pins.folderPeek") }
+    }
+    /// The card pins show on hover (pinPreviews) on every tab too: a row in
+    /// the column, a tile in the column of icons, a page in a peek list.
+    /// Off unless turned on: a card under the pointer on every tab is a
+    /// change of look (#2057).
+    @Published var tabPreviews: Bool {
+        didSet { store.set(tabPreviews, forKey: "tabs.preview") }
     }
     /// A pin goes back to the page it was pinned at when it is closed with
     /// ⌘W and when Search opens again, as Arc's pins do, rather than keeping
@@ -2117,6 +2132,7 @@ final class Preferences: ObservableObject {
         // Built in, with no switch since 27 Nov 2026; a choice made before stands (see Retired).
         pinFolders = Retired.on("pins.folders", store)
         pinFolderPeek = store.bool(forKey: "pins.folderPeek")
+        tabPreviews = store.bool(forKey: "tabs.preview")
         pinCommandOpensTab = store.bool(forKey: "pins.commandNewTab")
         pinLinksOpenTabs = store.bool(forKey: "pins.linksNewTab")
         pinsSameTab = store.bool(forKey: "pins.sameTab")
@@ -2181,6 +2197,9 @@ final class Preferences: ObservableObject {
         backspaceGoesBack = store.bool(forKey: Preferences.backspaceKey)
         escapeStopsLoading = store.bool(forKey: "keys.escapeStops")
         keepsMediaKeys = store.bool(forKey: "media.keepKeys")
+        let taps = store.object(forKey: "swipe.taps") as? Bool ?? true
+        swipeTaps = taps
+        PageView.swipeTaps = taps
         pinsPeek = keepsSite
         readsTwins = Retired.off("reader.twins", store)
         // Built in, with no switch since 27 Nov 2026; a choice made before stands (see Retired).
