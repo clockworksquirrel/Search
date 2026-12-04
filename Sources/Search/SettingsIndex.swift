@@ -780,8 +780,8 @@ enum SettingsIndex {
               title: "The ⌘T field", detail: "In the middle of the window, and finding your open tabs",
               kind: .wide, advanced: true),
         .init(id: "field.window", group: "opening", icon: "rectangle.center.inset.filled",
-              title: "The field in the middle of the window", detail: "⌘T's and ⌘L's field over a page, centred on the window and higher up",
-              more: "As Arc and Zen place it, near where Spotlight comes: the column is dimmed with the page. Off, the field is centred on the page beside the column.",
+              title: "The field in the middle of the window", detail: "Centre the floating field and an empty tab's field on the window",
+              more: "Over a page, ⌘T's and ⌘L's field sits higher up, as in Arc and Zen, and the column is dimmed with the page. An empty tab's field keeps its height, and each empty pane in Split View keeps its own field. Off, the field is centred on the page beside the column.",
               keys: ["field.window"], words: ["command bar", "cmd t", "cmd l", "spotlight", "centre", "center", "position", "arc", "zen"], advanced: true, within: "field.extras"),
         .init(id: "newtab.high", group: "opening", icon: "arrow.up.to.line",
               title: "A new tab's field higher up", detail: "On an empty tab, the field near the top of the window, not a little above the middle",
@@ -1181,6 +1181,17 @@ enum SettingsIndex {
         case "icloud.erase": return ICloudSync.shared.on
         default: return true
         }
+    }
+
+    /// What a dimmed dependent row says instead of its own line, as things
+    /// are set now: Transparency and Grain are dimmed for two reasons, and
+    /// with Glass off the space's Colour… has no Glass section to send you to.
+    @MainActor static func needs(_ item: SettingsItem, _ prefs: Preferences) -> String {
+        // Not a `case … where`: its condition would hold for the last name only.
+        if ["window.glass.clear", "window.glass.grain"].contains(item.id), !prefs.glass {
+            return "Only with Glass on, in Appearance › Window"
+        }
+        return needs(item)
     }
 
     /// What a dimmed dependent row says instead of its own line.
