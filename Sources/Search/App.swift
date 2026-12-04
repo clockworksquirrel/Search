@@ -2161,15 +2161,26 @@ struct ContentView: View {
         // sends its form, and ↑ moves the caret as it always did.
         // A word still being composed (Japanese, Chinese, Korean input) keeps
         // ↓, ↑ and Return for its own candidates.
+        // Only while the caret is still in a box that takes typing, by
+        // WebKit's own word: a page view has an input context then and only
+        // then. A box a single-page site takes out of the document (YouTube
+        // moving on, a sign-in swapped for the next step) sends no blur, so
+        // its list stayed up and every ↓ went to the list, never to the
+        // page, which then never scrolled. Such a list hangs from nothing
+        // and goes with the first arrow, which is the page's.
         if browser.suggesting != nil, let page = event.window?.firstResponder as? PageView,
            !((page as AnyObject as? NSTextInputClient)?.hasMarkedText() ?? false),
            flags.intersection([.command, .option, .control]).isEmpty {
             let shifted = flags.contains(.shift)
-            switch event.keyCode {
-            case 125 where !shifted: if browser.moveChoice(by: 1) { return true }
-            case 126 where !shifted: if browser.moveChoice(by: -1) { return true }
-            case 36, 76: if browser.takeLitChoice(alone: shifted) { return true }
-            default: break
+            if page.inputContext == nil {
+                if event.keyCode == 125 || event.keyCode == 126 { browser.dropChoice() }
+            } else {
+                switch event.keyCode {
+                case 125 where !shifted: if browser.moveChoice(by: 1) { return true }
+                case 126 where !shifted: if browser.moveChoice(by: -1) { return true }
+                case 36, 76: if browser.takeLitChoice(alone: shifted) { return true }
+                default: break
+                }
             }
         }
 
